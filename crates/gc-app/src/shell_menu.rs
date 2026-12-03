@@ -19,6 +19,19 @@ pub fn show(_hwnd: isize, _paths: &[PathBuf]) -> Result<bool, String> {
     Err("the shell menu is only available on Windows".into())
 }
 
+/// Drags `paths` out of the window (copy, move or shortcut, as the drop target and the keys
+/// held decide). Must be called while the left button is down; blocks until it is released.
+#[cfg(windows)]
+pub fn drag(hwnd: isize, paths: &[PathBuf]) -> Result<(), String> {
+    // SAFETY: as for `show`.
+    unsafe { imp::drag(windows::Win32::Foundation::HWND(hwnd as _), paths).map_err(|e| e.to_string()) }
+}
+
+#[cfg(not(windows))]
+pub fn drag(_hwnd: isize, _paths: &[PathBuf]) -> Result<(), String> {
+    Err("drag and drop is only available on Windows".into())
+}
+
 #[cfg(windows)]
 mod imp {
     use std::ffi::c_void;
@@ -29,10 +42,11 @@ mod imp {
 
     use windows::core::{Interface, PCSTR, PCWSTR};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::System::Com::{CoTaskMemFree, IDataObject};
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
-        DefSubclassProc, IContextMenu, IContextMenu2, IShellFolder, RemoveWindowSubclass, SHBindToParent, SHParseDisplayName,
+        BHID_DataObject, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, DefSubclassProc, IContextMenu, IContextMenu2, IShellFolder, RemoveWindowSubclass, SHBindToParent, SHParseDisplayName,
         SetWindowSubclass, CMF_NORMAL, CMINVOKECOMMANDINFO,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -56,7 +70,7 @@ mod imp {
         }
     }
 
-    pub unsafe fn show(hwnd: HWND, paths: &[PathBuf]) -> windows::core::Result<bool> {
+    unsafe fn parse(paths: &[PathBuf]) -> windows::core::Result<Vec<Pidl>> {
         let mut pidls = Vec::new();
         for path in paths {
             let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -64,6 +78,21 @@ mod imp {
             SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None)?;
             pidls.push(Pidl(pidl));
         }
+        Ok(pidls)
+    }
+
+    pub unsafe fn drag(hwnd: HWND, paths: &[PathBuf]) -> windows::core::Result<()> {
+        let pidls = parse(paths)?;
+        let ids: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| p.0 as *const _).collect();
+        let items = SHCreateShellItemArrayFromIDLists(&ids)?;
+        let data: IDataObject = items.BindToHandler(None, &BHID_DataObject)?;
+        // No drop source of our own: the shell supplies one, with the usual drag image.
+        SHDoDragDrop(hwnd, &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK)?;
+        Ok(())
+    }
+
+    pub unsafe fn show(hwnd: HWND, paths: &[PathBuf]) -> windows::core::Result<bool> {
+        let pidls = parse(paths)?;
         let mut folder: Option<IShellFolder> = None;
         let mut children: Vec<*const ITEMIDLIST> = Vec::new();
         for pidl in &pidls {

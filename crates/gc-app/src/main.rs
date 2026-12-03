@@ -210,6 +210,8 @@ fn speed_graph(ui: &mut egui::Ui, values: &[f32]) {
 }
 
 struct App {
+    /// A drag-and-drop just ended: egui still thinks the mouse button is down.
+    release_pointer: bool,
     panels: [Panel; 2],
     active: usize,
     dialog: Option<Dialog>,
@@ -315,6 +317,7 @@ impl App {
             cmd_text: String::new(),
             cmd_focus: false,
             cmd_has_focus: false,
+            release_pointer: false,
             cmd_history: Vec::new(),
             cmd_pos: None,
             active: 0,
@@ -874,6 +877,10 @@ impl App {
     fn handle_keys(&mut self, ctx: &egui::Context) {
         let pressed = |ctx: &egui::Context, k: Key| ctx.input(|i| i.key_pressed(k));
         let ctrl = ctx.input(|i| i.modifiers.ctrl);
+        // The location box handles its own keys (Enter, Esc, editing).
+        if self.panels.iter().any(|p| p.path_editing()) {
+            return;
+        }
         // While the quick filter box is open, typing belongs to it: only these keys are ours.
         if self.panels[self.active].filter_open() {
             let panel = &mut self.panels[self.active];
@@ -1076,6 +1083,19 @@ impl App {
     fn handle_panel_actions(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         for i in 0..2 {
             match self.panels[i].action.take() {
+                Some(PanelAction::DragOut(paths)) => {
+                    self.active = i;
+                    self.status = match window_handle(frame) {
+                        // Blocks until the files are dropped or the drag is cancelled.
+                        Some(hwnd) => shell_menu::drag(hwnd, &paths).err().map(|e| format!("Drag and drop failed: {e}")),
+                        None => Some("Drag and drop failed: no window handle.".into()),
+                    };
+                    // The button was released outside egui's sight (see `raw_input_hook`).
+                    self.release_pointer = true;
+                    ctx.request_repaint();
+                    // A move by the drop target takes the files away.
+                    self.reload_all();
+                }
                 Some(PanelAction::ShellMenu(paths)) => {
                     self.active = i;
                     let mut rename = false;
@@ -1716,6 +1736,15 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Windows' drag loop swallows the mouse release; tell egui, or it keeps dragging.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if std::mem::take(&mut self.release_pointer) {
+            let pos = ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default();
+            raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+            raw.events.push(egui::Event::PointerGone);
+        }
+    }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         log::log("on_exit called");
         gc_archive::cleanup_nested();
@@ -1758,7 +1787,7 @@ impl App {
             self.handle_keys(ctx);
             // Tab switches panels here. egui also uses it to move the keyboard focus to a button,
             // where Enter or Space would then press it: keep nothing focused.
-            if !self.panels.iter().any(|p| p.filter_open()) && !self.cmd_has_focus && !self.cmd_focus {
+            if !self.panels.iter().any(|p| p.filter_open() || p.path_editing()) && !self.cmd_has_focus && !self.cmd_focus {
                 ctx.memory_mut(|m| {
                     if let Some(id) = m.focused() {
                         m.surrender_focus(id);

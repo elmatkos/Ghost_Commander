@@ -102,7 +102,7 @@ const GROUPS: [(&str, &[(&str, &str)]); 10] = [
     ),
     (
         "Mouse",
-        &[("Right click", "Windows context menu of the item"), ("Click a heading", "Sort by Name, Size or Date; click again to reverse"), ("Drive buttons", "Switch drive; \\ goes to the root, .. one folder up")],
+        &[("Drag a file", "Drag it (or the marked files) to another program or to Explorer: copy, move or shortcut as Windows decides (Ctrl copies, Shift moves)"), ("Click the path", "The whole path is selected: Ctrl+C copies it, type another and press Enter to go there, Esc cancels"), ("Right click", "Windows context menu of the item"), ("Click a heading", "Sort by Name, Size or Date; click again to reverse"), ("Drive buttons", "Switch drive; \\ goes to the root, .. one folder up")],
     ),
 ];
 

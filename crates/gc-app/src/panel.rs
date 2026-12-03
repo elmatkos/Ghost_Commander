@@ -60,6 +60,8 @@ pub enum FileUse {
 
 /// Something the user asked for that only the app can do (it owns the other panel and the jobs).
 pub enum PanelAction {
+    /// Mouse drag of disk items: hand them to Windows as a drag-and-drop operation.
+    DragOut(Vec<PathBuf>),
     /// Right click on disk items: show the Windows shell menu for them.
     ShellMenu(Vec<PathBuf>),
     /// Enter on a plain file: open it with the Windows default program.
@@ -101,6 +103,10 @@ pub struct Panel {
     sort_desc: bool,
     filter: String,
     filter_open: bool,
+    /// Text of the location line while it is being edited.
+    path_edit: Option<String>,
+    /// The location box was just opened: focus it and select everything.
+    path_focus: bool,
     filter_focus: bool,
     cursor: usize,
     marked: HashSet<PathBuf>,
@@ -150,6 +156,8 @@ impl Panel {
             sort_desc: false,
             filter: String::new(),
             filter_open: false,
+            path_edit: None,
+            path_focus: false,
             filter_focus: false,
             cursor: 0,
             marked: HashSet::new(),
@@ -361,6 +369,68 @@ impl Panel {
         let keep = self.entries.get(self.cursor).map(|e| e.name.clone());
         sort_entries(&mut self.listing, self.sort, self.sort_desc);
         self.apply_view(keep);
+    }
+
+    /// True while the location line is a text box: the keyboard belongs to it.
+    pub fn path_editing(&self) -> bool {
+        self.path_edit.is_some()
+    }
+
+    /// Goes where the user typed: a folder is opened, a file is shown in its folder.
+    pub fn go_typed(&mut self, typed: &str) {
+        let typed = typed.trim().trim_matches('"').trim();
+        if typed.is_empty() || typed == self.location() {
+            return;
+        }
+        // `C:` alone means the root of the drive, not the process's current folder on it.
+        let mut path = if typed.len() == 2 && typed.ends_with(':') { PathBuf::from(format!("{typed}\\")) } else { PathBuf::from(typed) };
+        if path.is_relative() {
+            if let Some(base) = self.disk_folder() {
+                path = base.join(path);
+            }
+        }
+        // Folds away `.` and `..` and turns `/` into the native separator.
+        let path = std::path::absolute(&path).unwrap_or(path);
+        if path.is_dir() {
+            self.go_to(path, None);
+        } else if path.is_file() {
+            self.go_to_file(&path);
+        } else {
+            self.error = Some(format!("Path not found: {typed}"));
+        }
+    }
+
+    /// The location line: a click turns it into a text box with the whole path selected.
+    fn show_location(&mut self, ui: &mut egui::Ui, id: &str, clicked: &mut bool) {
+        let Some(mut text) = self.path_edit.take() else {
+            let label = egui::Label::new(egui::RichText::new(self.location()).monospace()).truncate().selectable(false).sense(Sense::click());
+            if ui.add(label).on_hover_text("Click to copy or type a path").clicked() {
+                self.path_edit = Some(self.location());
+                self.path_focus = true;
+                *clicked = true;
+            }
+            return;
+        };
+        let mut out = egui::TextEdit::singleline(&mut text)
+            .id_salt((id, "location"))
+            .font(egui::TextStyle::Monospace)
+            .desired_width(f32::INFINITY)
+            .show(ui);
+        if self.path_focus {
+            self.path_focus = false;
+            out.response.request_focus();
+            let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
+            out.state.cursor.set_char_range(Some(all));
+            out.state.store(ui.ctx(), out.response.id);
+            self.path_edit = Some(text);
+        } else if out.response.lost_focus() {
+            // Enter goes there; Esc, Tab or a click elsewhere leave the folder as it is.
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                self.go_typed(&text);
+            }
+        } else {
+            self.path_edit = Some(text);
+        }
     }
 
     pub fn filter_open(&self) -> bool {
@@ -1029,7 +1099,7 @@ impl Panel {
                 ui.spinner();
                 ui.label(format!("{} {}...", if self.ftp.is_some() { "Reading" } else { "Connecting to" }, w.label));
             } else {
-                ui.add(egui::Label::new(egui::RichText::new(self.location()).monospace()).truncate());
+                self.show_location(ui, id, &mut clicked);
             }
         });
         if let Some(err) = &self.error {
@@ -1053,7 +1123,7 @@ impl Panel {
 
         let out = area.show_rows(ui, ROW_H, self.entries.len(), |ui, range| {
             for i in range {
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
                 if resp.clicked() || resp.double_clicked() {
                     self.cursor = i;
                     clicked = true;
@@ -1063,6 +1133,14 @@ impl Panel {
                     return;
                 }
                 if self.entries[i].name != PARENT {
+                    if resp.drag_started_by(egui::PointerButton::Primary) && self.disk_folder().is_some() {
+                        // Like Explorer: dragging an unmarked row takes that row alone.
+                        self.cursor = i;
+                        clicked = true;
+                        let path = self.entries[i].path.clone();
+                        let paths = if self.marked.contains(&path) { self.targets() } else { vec![path] };
+                        self.action = Some(PanelAction::DragOut(paths));
+                    }
                     if resp.secondary_clicked() {
                         self.cursor = i;
                         clicked = true;
@@ -1262,6 +1340,22 @@ pub fn fmt_size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn typed_path_opens_folders_and_reports_missing_ones() {
+        let root = std::env::temp_dir().join(format!("gc_typed_{}", std::process::id()));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("f.txt"), b"x").unwrap();
+        let mut p = new_panel(&root);
+        p.go_typed("\"sub\"");
+        assert_eq!(p.cwd, root.join("sub"));
+        p.go_typed("..");
+        assert_eq!(p.cwd, root);
+        p.go_typed("no such folder");
+        assert_eq!(p.cwd, root);
+        assert!(p.error.is_some());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn long_names_are_shortened_in_the_middle() {
         assert_eq!(super::shorten_middle("short.txt", 20), "short.txt");

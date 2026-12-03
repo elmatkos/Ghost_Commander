@@ -99,6 +99,11 @@ Branding lives in `assets/` (`icon.ico` is embedded into the exe by `crates/gc-a
 - Panels re-read a changing folder (a copy into it) on a worker thread, at most every 300 ms (less often for big folders), so the window stays usable.
 - Config > Options: "Show x of y free of the current drive under the buttons" (a line under the drive buttons) and **Diagnostics**: write `gc.log` (off by default). Command line: `--log` (or `/log`) switches it on, `--no-log` forces it off.
 
+## Drag out and the path line (v0.39.0)
+Drag a file or folder from a panel with the left button to another program or to Explorer; dragging a marked row takes all marked items. It is the normal Windows drag and drop (`SHDoDragDrop` with the shell's data object), so the target and the keys held decide between copy, move and shortcut (Ctrl copies, Shift moves; dropping on a folder of the same drive moves by default, as in Explorer). Disk items only, not items inside archives or on FTP servers. A program running as administrator cannot receive drops from a non-elevated one and the other way round (a Windows rule).
+
+Click the path line above a panel: it becomes a text box with the whole path selected. Ctrl+C copies it; type another path and press Enter to go there (a file path shows the file in its folder, a relative path starts from the current folder); Esc, Tab or a click elsewhere leave things as they were.
+
 ## Themes and file icons
 
 Config > Themes opens the theme editor (live preview). Built-in themes: Dark, Light, Ghost, Norton Classic. Custom themes are TOML files in `%APPDATA%\Ghost Commander\themes\`; the editor saves them there, and the selected theme is remembered in `settings.toml`.
