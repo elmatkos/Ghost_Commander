@@ -229,6 +229,8 @@ impl Theme {
         // a different one) and the first frame switches away from the visuals set here.
         ctx.set_theme(if self.dark { egui::Theme::Dark } else { egui::Theme::Light });
         ctx.set_visuals(v);
+        // egui's default scroll bars float over the content and hide the end of long lines.
+        ctx.all_styles_mut(|s| s.spacing.scroll = egui::style::ScrollStyle::solid());
     }
 }
 
