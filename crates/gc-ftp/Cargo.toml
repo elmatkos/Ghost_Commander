@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 gc-core = { path = "../gc-core" }
-suppaftp = { version = "6", default-features = false, features = ["rustls"] }
+suppaftp = { version = "13", default-features = false, features = ["rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }

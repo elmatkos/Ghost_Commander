@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gc_core::jobs::{Progress, Resolution};
 use gc_core::Entry;
-use suppaftp::list::File as ListFile;
+use suppaftp::list::{File as ListFile, ListParser};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
@@ -83,7 +83,18 @@ impl Target {
         if host.is_empty() {
             return Err("The link has no host name.".into());
         }
-        Ok(Target { host, port, user, password, secure, insecure_tls: false, path: percent_decode(path) })
+        let target = Target { host, port, user, password, secure, insecure_tls: false, path: percent_decode(path) };
+        target.check()?;
+        Ok(target)
+    }
+
+    /// A line break in the login or path would start a second FTP command on the control channel.
+    fn check(&self) -> Result<(), String> {
+        let broken = [&self.user, &self.password, &self.path].iter().any(|s| s.contains(['\r', '\n', '\0']));
+        if broken {
+            return Err("The user name, password or path contains a line break.".into());
+        }
+        Ok(())
     }
 }
 
@@ -202,7 +213,7 @@ impl Conn {
         let mut files: Vec<ListFile> = Vec::new();
         let mut how = "MLSD";
         match ftp.mlsd(Some(dir)) {
-            Ok(lines) => files.extend(lines.iter().filter_map(|l| ListFile::from_mlsx_line(l).ok())),
+            Ok(lines) => files.extend(lines.iter().filter_map(|l| ListParser::parse_mlsd(l).ok())),
             Err(e) => {
                 connlog::log(format!("MLSD {dir} not usable ({e}), trying LIST"));
                 how = "LIST";
@@ -306,6 +317,7 @@ fn step_err(step: &str, e: FtpError) -> io::Error {
 }
 
 fn open_steps(t: &Target) -> io::Result<RustlsFtpStream> {
+    t.check().map_err(io::Error::other)?; // saved sessions do not pass through from_url
     let addrs: Vec<_> = (t.host.as_str(), t.port).to_socket_addrs().map_err(|e| {
         connlog::log(format!("Cannot resolve {}: {e}", t.host));
         e
@@ -492,7 +504,7 @@ fn get_file(conn: &SharedConn, remote: &str, local: &Path, size: u64, p: &Progre
         p.done.fetch_add(n as u64, Ordering::Relaxed);
     }
     out.flush()?;
-    ftp.finalize_retr_stream(stream).map_err(|e| step_err(&format!("RETR {remote} (end)"), e))?;
+    stream.finish().map_err(|e| step_err(&format!("RETR {remote} (end)"), e))?;
     connlog::log(format!("RETR {remote}: done"));
     Ok(true)
 }
@@ -619,7 +631,7 @@ fn put_file(conn: &SharedConn, local: &Path, remote: &str, size: u64, known: &mu
         stream.write_all(&buf[..n])?;
         p.done.fetch_add(n as u64, Ordering::Relaxed);
     }
-    ftp.finalize_put_stream(stream).map_err(|e| step_err(&format!("STOR {remote} (end)"), e))?;
+    stream.finish().map_err(|e| step_err(&format!("STOR {remote} (end)"), e))?;
     connlog::log(format!("STOR {remote}: done"));
     Ok(true)
 }
@@ -694,6 +706,13 @@ mod tests {
         assert!(Target::from_url("http://x").is_err());
         assert!(Target::from_url("ftp://").is_err());
         assert!(Target::from_url("ftp://h:abc").is_err());
+    }
+
+    #[test]
+    fn url_rejects_encoded_line_breaks() {
+        for url in ["ftp://a%0D%0ADELE%20x@h", "ftp://a:b%0Ac@h", "ftp://h/dir%0D%0ADELE%20x"] {
+            assert!(Target::from_url(url).is_err(), "{url}");
+        }
     }
 
     #[test]
