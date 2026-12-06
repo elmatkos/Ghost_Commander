@@ -11,12 +11,12 @@ use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_
 use windows::Win32::System::SystemInformation::{GetFirmwareType, GetSystemFirmwareTable, GetTickCount64, GlobalMemoryStatusEx, FIRMWARE_TABLE_PROVIDER, FIRMWARE_TYPE, MEMORYSTATUSEX};
 use windows::Win32::System::TpmBaseServices::{Tbsi_GetDeviceInfo, TPM_DEVICE_INFO};
 
-/// True when the DLL can be loaded; the optional DLLs are delay-loaded so the exe also starts without them (WinPE).
+/// True when the DLL can be loaded from System32 (never from the exe's folder); the optional DLLs are delay-loaded so the exe also starts without them (WinPE).
 fn dll_available(name: &str) -> bool {
-    use windows::Win32::System::LibraryLoader::LoadLibraryW;
+    use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
     let name = wide(name);
     // SAFETY: NUL-terminated name; the handle is intentionally kept (the DLL is needed afterwards).
-    unsafe { LoadLibraryW(PCWSTR(name.as_ptr())).is_ok() }
+    unsafe { LoadLibraryExW(PCWSTR(name.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32).is_ok() }
 }
 
 fn wide(s: &str) -> Vec<u16> {

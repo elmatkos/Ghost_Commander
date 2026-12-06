@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gc_core::jobs::{self, Job, Progress};
+use gc_core::safety::{safe_name, set_zone, zone_of};
 use gc_core::Entry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,7 +80,7 @@ fn normalize(name: &str) -> Option<String> {
         match part {
             "" | "." => {}
             ".." => return None,
-            p if p.contains(':') => return None,
+            p if !safe_name(p) => return None,
             p => parts.push(p),
         }
     }
@@ -93,6 +94,16 @@ type CachedIndex = (PathBuf, u64, Option<SystemTime>, std::sync::Arc<ArchiveInde
 /// on disk (size or time) is read again.
 static INDEX_CACHE: std::sync::Mutex<Vec<CachedIndex>> = std::sync::Mutex::new(Vec::new());
 const INDEX_CACHE_SIZE: usize = 8;
+/// Limits the index. Tar and RAR stop reading at the limit; the zip and 7z libraries read their whole
+/// directory first, so for those it only limits what is kept and shown.
+const MAX_ENTRIES: usize = 2_000_000;
+
+fn check_count(entries: usize) -> io::Result<()> {
+    if entries > MAX_ENTRIES {
+        return Err(io::Error::other(format!("the archive lists more than {MAX_ENTRIES} entries")));
+    }
+    Ok(())
+}
 
 /// Like [`open`], but a recently opened and unchanged archive comes from memory.
 pub fn open_cached(file: &Path) -> io::Result<std::sync::Arc<ArchiveIndex>> {
@@ -125,6 +136,7 @@ pub fn open(file: &Path) -> io::Result<ArchiveIndex> {
         Kind::Tar(c) => read_tar_index(file, c)?,
         Kind::Rar => read_rar_index(file)?,
     };
+    check_count(entries.len())?;
     Ok(ArchiveIndex { file: file.to_path_buf(), kind, entries })
 }
 
@@ -178,6 +190,7 @@ fn read_rar_index(file: &Path) -> io::Result<Vec<ArchiveEntry>> {
     for header in archive {
         let header = header.map_err(|e| io::Error::other(e.to_string()))?;
         let Some(path) = normalize(&header.filename.to_string_lossy()) else { continue };
+        check_count(entries.len() + 1)?;
         entries.push(ArchiveEntry { path, is_dir: header.is_directory(), size: header.unpacked_size, modified: dos_time(header.file_time), zip_index: 0 });
     }
     Ok(entries)
@@ -206,6 +219,7 @@ fn read_tar_index(file: &Path, compression: Compression) -> io::Result<Vec<Archi
         }
         let Some(path) = entry.path().ok().and_then(|p| normalize(&p.to_string_lossy())) else { continue };
         let modified = entry.header().mtime().ok().filter(|&s| s > 0).map(|s| UNIX_EPOCH + Duration::from_secs(s));
+        check_count(entries.len() + 1)?;
         entries.push(ArchiveEntry { path, is_dir: kind.is_dir(), size: entry.size(), modified, zip_index: 0 });
     }
     Ok(entries)
@@ -276,16 +290,23 @@ impl ArchiveIndex {
     pub fn extract(&self, selected: &[String], dest_dir: &Path, p: &Progress) {
         let items = self.expand(selected);
         p.total.store(items.iter().filter(|i| !i.is_dir).map(|i| i.size).sum(), std::sync::atomic::Ordering::Relaxed);
+        // A downloaded archive passes its Mark-of-the-Web on to every file taken out of it.
+        let zone = zone_of(&self.file);
+        let mark = |written: &Path| {
+            if let Some(z) = &zone {
+                set_zone(written, z);
+            }
+        };
         match self.kind {
-            Kind::Zip => self.extract_zip(&items, dest_dir, p),
-            Kind::SevenZip => self.extract_7z(&items, dest_dir, p),
-            Kind::Tar(c) => self.extract_tar(c, &items, dest_dir, p),
-            Kind::Rar => self.extract_rar(&items, dest_dir, p),
+            Kind::Zip => self.extract_zip(&items, dest_dir, p, &mark),
+            Kind::SevenZip => self.extract_7z(&items, dest_dir, p, &mark),
+            Kind::Tar(c) => self.extract_tar(c, &items, dest_dir, p, &mark),
+            Kind::Rar => self.extract_rar(&items, dest_dir, p, &mark),
         }
     }
 
     /// One pass over the archive; unwanted entries are skipped (solid archives still decode them).
-    fn extract_rar(&self, items: &[Item], dest_dir: &Path, p: &Progress) {
+    fn extract_rar(&self, items: &[Item], dest_dir: &Path, p: &Progress, mark: &(dyn Fn(&Path) + Sync)) {
         let mut wanted: HashMap<&str, (&PathBuf, u64)> = HashMap::new();
         for entry in items {
             if entry.is_dir {
@@ -309,6 +330,7 @@ impl ArchiveIndex {
                         match prepare_parent(&target).map(|_| jobs::claim_target(&target, p)) {
                             Ok(Some(target)) => {
                                 let next = header.extract_to(&target)?;
+                                mark(&target);
                                 p.done.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
                                 next
                             }
@@ -333,7 +355,7 @@ impl ArchiveIndex {
     }
 
     /// One pass over the stream, writing only the wanted entries.
-    fn extract_tar(&self, compression: Compression, items: &[Item], dest_dir: &Path, p: &Progress) {
+    fn extract_tar(&self, compression: Compression, items: &[Item], dest_dir: &Path, p: &Progress, mark: &(dyn Fn(&Path) + Sync)) {
         let mut wanted: HashMap<&str, &PathBuf> = HashMap::new();
         for entry in items {
             if entry.is_dir {
@@ -352,8 +374,10 @@ impl ArchiveIndex {
                 let mut entry = entry?;
                 let Some(rel) = entry.path().ok().and_then(|n| normalize(&n.to_string_lossy())).and_then(|n| wanted.remove(n.as_str())) else { continue };
                 let (size, target) = (entry.size(), dest_dir.join(rel));
-                if let Err(e) = prepare_parent(&target).and_then(|_| jobs::copy_stream(&mut entry, size, &target, p).map(|_| ())) {
-                    p.fail(format!("{}: {e}", target.display()));
+                match prepare_parent(&target).and_then(|_| jobs::copy_stream(&mut entry, size, &target, p)) {
+                    Ok(Some(written)) => mark(&written),
+                    Ok(None) => {}
+                    Err(e) => p.fail(format!("{}: {e}", target.display())),
                 }
             }
             Ok(())
@@ -365,7 +389,7 @@ impl ArchiveIndex {
 
     /// Deflate is CPU-bound and entries are independent, so files are spread over all cores;
     /// every chunk opens its own handle because `ZipArchive` is not shareable.
-    fn extract_zip(&self, items: &[Item], dest_dir: &Path, p: &Progress) {
+    fn extract_zip(&self, items: &[Item], dest_dir: &Path, p: &Progress, mark: &(dyn Fn(&Path) + Sync)) {
         use rayon::prelude::*;
 
         for entry in items.iter().filter(|i| i.is_dir) {
@@ -387,16 +411,18 @@ impl ArchiveIndex {
                 let target = dest_dir.join(&entry.rel);
                 let result = prepare_parent(&target).and_then(|_| {
                     let mut f = zip.by_index(entry.zip_index).map_err(io::Error::other)?;
-                    jobs::copy_stream(&mut f, entry.size, &target, p).map(|_| ())
+                    jobs::copy_stream(&mut f, entry.size, &target, p)
                 });
-                if let Err(e) = result {
-                    p.fail(format!("{}: {e}", entry.path));
+                match result {
+                    Ok(Some(written)) => mark(&written),
+                    Ok(None) => {}
+                    Err(e) => p.fail(format!("{}: {e}", entry.path)),
                 }
             }
         });
     }
 
-    fn extract_7z(&self, items: &[Item], dest_dir: &Path, p: &Progress) {
+    fn extract_7z(&self, items: &[Item], dest_dir: &Path, p: &Progress, mark: &(dyn Fn(&Path) + Sync)) {
         let mut wanted: HashMap<&str, &PathBuf> = HashMap::new();
         for entry in items {
             let rel = &entry.rel;
@@ -421,8 +447,10 @@ impl ArchiveIndex {
             }
             let Some(rel) = normalize(&entry.name).and_then(|n| wanted.get(n.as_str()).copied()) else { return Ok(true) };
             let target = dest_dir.join(rel);
-            if let Err(e) = prepare_parent(&target).and_then(|_| jobs::copy_stream(data, entry.size, &target, p).map(|_| ())) {
-                p.fail(format!("{}: {e}", entry.name));
+            match prepare_parent(&target).and_then(|_| jobs::copy_stream(data, entry.size, &target, p)) {
+                Ok(Some(written)) => mark(&written),
+                Ok(None) => {}
+                Err(e) => p.fail(format!("{}: {e}", entry.name)),
             }
             Ok(true)
         });
@@ -989,5 +1017,41 @@ mod tests {
         assert!(is_archive(Path::new("x.ZIP")));
         assert!(is_archive(Path::new("x.7z")));
         assert!(!is_archive(Path::new("x.txt")));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod zone_tests {
+    use super::*;
+
+    #[test]
+    fn mark_of_the_web_follows_the_files() {
+        let dir = std::env::temp_dir().join(format!("gc_motw_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src").join("a.exe"), "x").unwrap();
+        let mark: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+        for (name, rar) in [("t.zip", false), ("s.rar", true)] {
+            let file = dir.join(name);
+            if rar {
+                fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/solid.rar"), &file).unwrap();
+            } else {
+                let mut w = zip::ZipWriter::new(File::create(&file).unwrap());
+                w.start_file("a.exe", zip::write::SimpleFileOptions::default()).unwrap();
+                io::Write::write_all(&mut w, b"x").unwrap();
+                w.finish().unwrap();
+            }
+            set_zone(&file, mark);
+            let index = open(&file).unwrap();
+            let all: Vec<String> = index.list("").iter().map(|e| e.name.clone()).collect();
+            let out = dir.join(format!("out_{name}"));
+            fs::create_dir_all(&out).unwrap();
+            let p = Progress::default();
+            index.extract(&all, &out, &p);
+            assert!(p.errors().is_empty(), "{:?}", p.errors());
+            let (path, ..) = index.entry_list().into_iter().find(|e| !e.1).unwrap();
+            assert_eq!(zone_of(&out.join(path)).as_deref(), Some(mark), "{name}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

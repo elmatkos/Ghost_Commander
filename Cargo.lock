@@ -1424,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "gc-app"
-version = "0.39.2"
+version = "0.39.3"
 dependencies = [
  "cfb",
  "chrono",
@@ -1451,7 +1451,7 @@ dependencies = [
 
 [[package]]
 name = "gc-archive"
-version = "0.39.2"
+version = "0.39.3"
 dependencies = [
  "chrono",
  "flate2",
@@ -1466,7 +1466,7 @@ dependencies = [
 
 [[package]]
 name = "gc-core"
-version = "0.39.2"
+version = "0.39.3"
 dependencies = [
  "crc32fast",
  "md-5",
@@ -1478,8 +1478,9 @@ dependencies = [
 
 [[package]]
 name = "gc-dism"
-version = "0.39.2"
+version = "0.39.3"
 dependencies = [
+ "gc-core",
  "serde",
  "toml 0.8.23",
  "windows-sys 0.59.0",
@@ -1487,7 +1488,7 @@ dependencies = [
 
 [[package]]
 name = "gc-ftp"
-version = "0.39.2"
+version = "0.39.3"
 dependencies = [
  "chrono",
  "gc-core",
@@ -1501,7 +1502,7 @@ dependencies = [
 
 [[package]]
 name = "gc-sysinfo"
-version = "0.39.2"
+version = "0.39.3"
 dependencies = [
  "gc-core",
  "windows 0.58.0",
@@ -4276,8 +4277,6 @@ dependencies = [
 [[package]]
 name = "unrar_sys"
 version = "0.5.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b77675b883cfbe6bf41e6b7a5cd6008e0a83ba497de3d96e41a064bbeead765"
 dependencies = [
  "cc",
  "libc",

@@ -38,6 +38,17 @@ pub fn set_enabled(on: bool) {
     }
 }
 
+/// Hides the login of an `ftp://user:password@host` argument. Everything up to the last `@` goes,
+/// so a password containing `@` or `/` cannot show through.
+fn redact(arg: &str) -> String {
+    if !arg.to_ascii_lowercase().starts_with("ftp") {
+        return arg.to_owned();
+    }
+    let Some(at) = arg.rfind('@') else { return arg.to_owned() };
+    let start = arg.find("://").map(|i| i + 3).filter(|&s| s <= at).unwrap_or(0);
+    format!("{}***{}", &arg[..start], &arg[at..])
+}
+
 /// Creates a fresh `gc.log` (next to the exe, else in the current folder). The panic hook, the
 /// crash filter and the stall watchdog are installed the first time and stay (silent while off).
 pub fn enable() {
@@ -50,7 +61,7 @@ pub fn enable() {
         *guard = file;
     }
     log(&format!("Ghost Commander v{} logging on", env!("CARGO_PKG_VERSION")));
-    log(&format!("args: {:?}, cwd: {:?}", std::env::args().collect::<Vec<_>>(), std::env::current_dir()));
+    log(&format!("args: {:?}, cwd: {:?}", std::env::args().map(|a| redact(&a)).collect::<Vec<_>>(), std::env::current_dir()));
     HOOKS.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -150,4 +161,17 @@ fn memory_summary() -> String {
 #[cfg(not(windows))]
 fn memory_summary() -> String {
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact;
+
+    #[test]
+    fn passwords_are_not_logged() {
+        assert_eq!(redact("ftp://u:p@ss/w@host/dir"), "ftp://***@host/dir");
+        assert_eq!(redact("ftps://u:secret@host"), "ftps://***@host");
+        assert_eq!(redact("ftp://host/dir"), "ftp://host/dir");
+        assert_eq!(redact("--log"), "--log");
+    }
 }

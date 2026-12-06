@@ -45,6 +45,11 @@ fn upload_list_download_delete() {
     assert!(p.errors().is_empty(), "{:?}", p.errors());
     assert_eq!(fs::read_to_string(back.join("src").join("a.txt")).unwrap(), "alpha");
     assert_eq!(fs::read(back.join("src").join("inner").join("b.bin")).unwrap().len(), 300_000);
+    if cfg!(windows) {
+        let zone = String::from_utf8(gc_core::safety::zone_of(&back.join("src").join("a.txt")).unwrap()).unwrap();
+        assert!(zone.contains("ZoneId=3") && zone.contains("HostUrl=ftp"), "{zone}");
+        assert!(!zone.contains(":p@"), "{zone}");
+    }
 
     // view copy
     let scratch = gc_ftp::download_to_scratch(&conn, &gc_ftp::join(&folder, "src/a.txt")).unwrap();

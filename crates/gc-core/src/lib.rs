@@ -3,6 +3,7 @@
 pub mod filetype;
 pub mod hash;
 pub mod jobs;
+pub mod safety;
 #[cfg(windows)]
 mod winfs;
 

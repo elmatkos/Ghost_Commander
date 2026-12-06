@@ -8,6 +8,7 @@ use std::sync::Arc;
 use eframe::egui::{self, Key, RichText};
 use egui_phosphor::regular as icon;
 use gc_core::hash::{self, HashJob};
+use gc_core::safety::safe_name;
 
 use crate::theme::Theme;
 
@@ -16,6 +17,8 @@ struct Row {
     expected: String,
     /// Index into the hash job, or `None` when the file does not exist.
     job_index: Option<usize>,
+    /// The listed name points outside the checksum file's folder and was not touched.
+    refused: bool,
 }
 
 enum State {
@@ -24,6 +27,22 @@ enum State {
     Failed(String),
     Missing,
     Error(String),
+}
+
+/// A name from a checksum file as a path below its folder; `None` for anything that could lead elsewhere.
+fn listed_path(name: &str) -> Option<PathBuf> {
+    let mut path = PathBuf::new();
+    let name = name.replace('\\', "/");
+    if name.starts_with('/') {
+        return None;
+    }
+    for part in name.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        if !safe_name(part) {
+            return None;
+        }
+        path.push(part);
+    }
+    (!path.as_os_str().is_empty()).then_some(path)
 }
 
 #[derive(Default)]
@@ -54,12 +73,14 @@ impl VerifyWindow {
         let dir = checksum_file.parent().map(Path::to_path_buf).unwrap_or_default();
         let mut paths: Vec<PathBuf> = Vec::new();
         for e in hash::parse_checksum_file(&text, &default_name) {
-            let path = dir.join(e.name.replace('/', "\\"));
-            let job_index = path.is_file().then(|| {
-                paths.push(path);
+            // Checked before the file system is asked: merely looking at `\\server\share` sends credentials.
+            let path = listed_path(&e.name).map(|p| dir.join(p));
+            let refused = path.is_none();
+            let job_index = path.filter(|p| p.is_file()).map(|p| {
+                paths.push(p);
                 paths.len() - 1
             });
-            self.rows.push(Row { name: e.name, expected: e.value, job_index });
+            self.rows.push(Row { name: e.name, expected: e.value, job_index, refused });
         }
         if self.rows.is_empty() {
             self.error = Some("No checksums found in this file.".into());
@@ -76,6 +97,9 @@ impl VerifyWindow {
     }
 
     fn state(&self, row: &Row) -> State {
+        if row.refused {
+            return State::Error("path outside this folder, not checked".into());
+        }
         let (Some(j), Some(job)) = (row.job_index, &self.job) else { return State::Missing };
         match job.files[j].result.lock().unwrap().as_ref() {
             None => State::Pending,
@@ -137,5 +161,18 @@ impl VerifyWindow {
         if !self.open {
             self.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listed_names_stay_in_the_folder() {
+        for bad in [r"\\host\share\f", "//host/share/f", r"C:\f", "C:x", "a/../../b", "..", "f:stream", "/f"] {
+            assert!(listed_path(bad).is_none(), "{bad}");
+        }
+        assert_eq!(listed_path("./sub/a b.iso").unwrap(), PathBuf::from("sub").join("a b.iso"));
     }
 }

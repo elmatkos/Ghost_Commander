@@ -373,7 +373,7 @@ impl App {
                 // Too big, binary or an unusual encoding: leave it to the system editor.
                 Ok(false) => {
                 #[cfg(windows)]
-                let editor = "notepad";
+                let editor = gc_core::safety::system32("notepad.exe");
                 #[cfg(not(windows))]
                 let editor = "xdg-open";
                 std::process::Command::new(editor).arg(&file).spawn().map(|_| ())
@@ -746,7 +746,7 @@ impl App {
             const CREATE_NEW_CONSOLE: u32 = 0x10;
             // /K keeps the console open to read the output; the extra quotes keep cmd from
             // stripping the first and last quote of a command that starts with a quoted path.
-            std::process::Command::new("cmd.exe").arg("/K").raw_arg(format!("\"{cmd}\"")).current_dir(&dir).creation_flags(CREATE_NEW_CONSOLE).spawn()
+            std::process::Command::new(gc_core::safety::system32("cmd.exe")).arg("/K").raw_arg(format!("\"{cmd}\"")).current_dir(&dir).creation_flags(CREATE_NEW_CONSOLE).spawn()
         };
         #[cfg(not(windows))]
         let spawned = std::process::Command::new("sh").arg("-c").arg(&cmd).current_dir(&dir).spawn();

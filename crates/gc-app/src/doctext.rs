@@ -13,11 +13,18 @@ pub fn extract(path: &Path) -> Option<(String, &'static str)> {
         "odt" => Some((odt_to_text(&zip_entry(path, "content.xml")?), "odt")),
         "msg" => Some((msg_to_text(path)?, "msg")),
         "rtf" => {
-            let bytes = std::fs::read(path).ok()?;
+            let bytes = read_capped(std::fs::File::open(path).ok()?)?;
             bytes.starts_with(b"{\\rtf").then(|| (rtf_to_text(&bytes), "rtf"))
         }
         _ => None,
     }
+}
+
+/// At most 128 MiB, so a crafted document cannot take all the memory.
+fn read_capped(r: impl Read) -> Option<Vec<u8>> {
+    let mut v = Vec::new();
+    r.take(128 * 1024 * 1024).read_to_end(&mut v).ok()?;
+    Some(v)
 }
 
 fn zip_entry(path: &Path, name: &str) -> Option<String> {
@@ -183,10 +190,7 @@ pub fn odt_to_text(xml: &str) -> String {
 type Msg = cfb::CompoundFile<std::fs::File>;
 
 fn stream(comp: &mut Msg, path: &str) -> Option<Vec<u8>> {
-    let mut s = comp.open_stream(path).ok()?;
-    let mut v = Vec::new();
-    s.read_to_end(&mut v).ok()?;
-    Some(v)
+    read_capped(comp.open_stream(path).ok()?)
 }
 
 /// String property `id` (4 hex digits) of the message (`storage` = "" ) or of an attachment storage.

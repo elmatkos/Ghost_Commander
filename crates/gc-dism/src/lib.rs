@@ -4,6 +4,7 @@
 //! DISM needs administrator rights. When this process is not elevated, every operation is started
 //! through a UAC prompt (`Start-Process -Verb RunAs`); output goes to a temp file that is followed
 //! while the operation runs, so a progress percentage and the full log are available either way.
+//! Nothing that runs elevated is read from a file: the whole command is on the command line.
 //!
 //! What is mounted is read from Windows (`Get-WindowsImage -Mounted`), so mounts made by other tools
 //! show up too. Our own small record file adds what Windows does not tell: when we mounted it.
@@ -15,6 +16,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use gc_core::safety::system32;
 use serde::{Deserialize, Serialize};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -101,11 +103,57 @@ impl Op {
     }
 }
 
-/// A path as a quoted batch-file argument (no trailing backslash, which would escape the quote).
+/// A path as a quoted command-line argument (no trailing backslash, which would escape the quote).
 fn q(p: &Path) -> String {
     let s = p.display().to_string();
-    let s = s.trim_end_matches('\\');
-    format!("\"{}\"", s.replace('%', "%%"))
+    format!("\"{}\"", s.trim_end_matches('\\'))
+}
+
+/// A PowerShell single-quoted string. Typographic quotes end such a string too, so they are doubled.
+fn ps_quote(s: &str) -> String {
+    let mut out = String::from("'");
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
+}
+
+/// The `cmd.exe` arguments that run `program` with its output sent to `out`, creating the mount
+/// folder first. `/d` skips the AutoRun commands from the registry. The exit code of `cmd.exe` is
+/// the one of `program`.
+fn cmd_line(op: &Op, program: &Path, args: &str, out: &Path) -> Result<String, String> {
+    let mkdir = match op {
+        Op::Mount { dir, .. } => format!("if not exist {} mkdir {} & ", q(dir), q(dir)),
+        _ => String::new(),
+    };
+    let line = format!("/d /v:off /s /c \"{mkdir}{} {args} > {} 2>&1\"", q(program), q(out));
+    // cmd expands %NAME% even inside quotes and a command line has no way to escape it.
+    if line.contains('%') {
+        return Err("A path containing % can only be used when Ghost Commander runs as administrator.".into());
+    }
+    Ok(line)
+}
+
+/// PowerShell that starts `cmd.exe` with `line` (`verb` asks for elevation), waits and ends with its
+/// exit code. A missing exit code is an error, so a failed job can never look successful.
+fn launcher(line: &str, verb: &str) -> Command {
+    let script = format!(
+        "try {{ $p = Start-Process -FilePath {} -ArgumentList {} {verb} -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop }} catch {{ [Console]::Error.Write($_.Exception.Message); exit 1 }}; \
+         if ($null -eq $p.ExitCode) {{ [Console]::Error.Write('the elevated job gave no exit code'); exit 1 }}; exit $p.ExitCode",
+        ps_quote(&system32("cmd.exe").display().to_string()),
+        ps_quote(line)
+    );
+    let mut c = Command::new(powershell_exe());
+    c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    c
+}
+
+fn powershell_exe() -> PathBuf {
+    system32(r"WindowsPowerShell\v1.0\powershell.exe")
 }
 
 // ---- state we remember --------------------------------------------------------
@@ -187,7 +235,7 @@ pub fn is_elevated() -> bool {
 }
 
 fn powershell(script: &str) -> Result<String, String> {
-    let mut cmd = Command::new("powershell.exe");
+    let mut cmd = Command::new(powershell_exe());
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
     #[cfg(windows)]
     {
@@ -397,26 +445,33 @@ fn clean_output(text: &str) -> String {
 }
 
 fn execute(op: &Op, state: &Arc<Mutex<RunState>>, on_change: &dyn Fn()) -> Result<(), String> {
-    let tmp = std::env::temp_dir().join(format!("gc_dism_{}_{}", std::process::id(), now()));
-    fs::create_dir_all(&tmp).map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
-    let (script, out, code) = (tmp.join("run.cmd"), tmp.join("out.txt"), tmp.join("code.txt"));
-    let mut body = String::from("@echo off\r\n");
-    if let Op::Mount { dir, .. } = op {
-        // The mount folder is created when it does not exist.
-        body += &format!("if not exist {} mkdir {}\r\n", q(dir), q(dir));
-    }
-    body += &format!("dism.exe {} > {} 2>&1\r\necho %errorlevel% > {}\r\n", op.dism_args(), q(&out), q(&code));
-    fs::write(&script, body).map_err(|e| e.to_string())?;
+    // A name that cannot be guessed, and `create_dir` fails if something is already there.
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let random = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), nanos);
+    let tmp = std::env::temp_dir().join(format!("gc_dism_{random:016x}"));
+    fs::create_dir(&tmp).map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
+    let out = tmp.join("out.txt");
+    let dism = system32("dism.exe");
 
     let elevated = is_elevated();
     let mut cmd = if elevated {
-        let mut c = Command::new("cmd.exe");
-        c.arg("/c").arg(&script);
+        if let Op::Mount { dir, .. } = op {
+            // The mount folder is created when it does not exist.
+            fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        let file = fs::File::create(&out).map_err(|e| e.to_string())?;
+        let mut c = Command::new(&dism);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.raw_arg(op.dism_args());
+        }
+        c.stderr(file.try_clone().map_err(|e| e.to_string())?).stdout(file);
         c
     } else {
-        let mut c = Command::new("powershell.exe");
-        let s = script.display().to_string().replace('\'', "''");
-        c.args(["-NoProfile", "-NonInteractive", "-Command", &format!("Start-Process -FilePath cmd.exe -ArgumentList '/c','\"{s}\"' -Verb RunAs -WindowStyle Hidden -Wait")]);
+        let line = cmd_line(op, &dism, &op.dism_args(), &out)?;
+        let mut c = launcher(&line, "-Verb RunAs");
+        c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
         c
     };
     #[cfg(windows)]
@@ -424,7 +479,7 @@ fn execute(op: &Op, state: &Arc<Mutex<RunState>>, on_change: &dyn Fn()) -> Resul
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = cmd.stderr(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().map_err(|e| format!("cannot start the job: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("cannot start the job: {e}"))?;
     let mut last = String::new();
     let status = loop {
         if let Ok(bytes) = fs::read(&out) {
@@ -448,13 +503,16 @@ fn execute(op: &Op, state: &Arc<Mutex<RunState>>, on_change: &dyn Fn()) -> Resul
     if let Ok(bytes) = fs::read(&out) {
         set_output(state, &String::from_utf8_lossy(&bytes));
     }
-    let exit = fs::read_to_string(&code).ok().and_then(|t| t.trim().parse::<i64>().ok());
     let _ = fs::remove_dir_all(&tmp);
-    match exit {
+    // Without elevation, text on stderr means the elevated process was never started.
+    if !elevated && !launcher_err.trim().is_empty() {
+        let e = launcher_err.trim();
+        return Err(if e.contains("canceled") || e.contains("cancelled") { "Administrator approval was cancelled.".into() } else { format!("The job did not run (UAC refused?): {e}") });
+    }
+    match status.code() {
         Some(0) => Ok(()),
         Some(n) => Err(format!("DISM ended with error code {n} (see the log)")),
-        None if !elevated => Err(if launcher_err.contains("canceled") || launcher_err.contains("cancelled") { "Administrator approval was cancelled.".into() } else { format!("The job did not run (UAC refused?): {}", launcher_err.trim()) }),
-        None => Err(format!("The job did not report a result (exit {status})")),
+        None => Err(format!("The job did not report a result ({status})")),
     }
 }
 
@@ -487,6 +545,50 @@ mod tests {
         assert_eq!(op.dism_args(), r#"/Mount-Image /ImageFile:"C:\a b\x.wim" /Index:2 /MountDir:"C:\mnt" /ReadOnly"#);
         assert_eq!(Op::UnmountDiscard { dir: r"D:\m".into() }.dism_args(), r#"/Unmount-Image /MountDir:"D:\m" /Discard"#);
         assert_eq!(Op::Commit { dir: r"D:\m".into() }.dism_args(), r#"/Commit-Image /MountDir:"D:\m""#);
+    }
+
+    #[test]
+    fn quoting() {
+        assert_eq!(ps_quote("a'b\u{2019}c"), "'a''b\u{2019}\u{2019}c'");
+        let op = Op::Commit { dir: r"D:\100%".into() };
+        assert!(cmd_line(&op, Path::new("dism.exe"), &op.dism_args(), Path::new("o")).is_err());
+    }
+
+    /// The command that runs elevated, run here without elevation and with `cmd.exe` in place of
+    /// DISM: checks that the folder is created and the output and exit code arrive.
+    #[cfg(windows)]
+    #[test]
+    fn elevated_command_runs() {
+        use std::os::windows::process::CommandExt;
+        let tmp = std::env::temp_dir().join(format!("gc dism & co {}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let (out, dir) = (tmp.join("out.txt"), tmp.join("mount (1)"));
+        let op = Op::Mount { wim: "x.wim".into(), index: 1, dir: dir.clone(), read_only: true };
+        let line = cmd_line(&op, &system32("cmd.exe"), "/d /c \"echo hello& exit 5\"", &out).unwrap();
+        let status = Command::new(system32("cmd.exe")).raw_arg(line).status().unwrap();
+        assert_eq!(status.code(), Some(5));
+        assert!(dir.is_dir());
+        assert_eq!(fs::read_to_string(&out).unwrap().trim(), "hello");
+        fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// The same chain through PowerShell and `Start-Process`, with awkward characters in the paths.
+    #[cfg(windows)]
+    #[test]
+    fn launcher_passes_the_command_and_exit_code() {
+        let tmp = std::env::temp_dir().join(format!("gc dism's & (co) {}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let (out, dir) = (tmp.join("out.txt"), tmp.join("mount's (1) & x"));
+        let op = Op::Mount { wim: "x.wim".into(), index: 1, dir: dir.clone(), read_only: true };
+        let line = cmd_line(&op, &system32("cmd.exe"), "/d /c \"echo hello& exit 5\"", &out).unwrap();
+        let run = launcher(&line, "").output().unwrap();
+        assert_eq!(run.status.code(), Some(5), "{}", String::from_utf8_lossy(&run.stderr));
+        assert!(run.stderr.is_empty(), "{}", String::from_utf8_lossy(&run.stderr));
+        assert!(dir.is_dir());
+        assert_eq!(fs::read_to_string(&out).unwrap().trim(), "hello");
+        fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]

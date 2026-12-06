@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use gc_core::jobs::{Progress, Resolution};
+use gc_core::safety::{safe_name, set_zone};
 use gc_core::Entry;
 use suppaftp::list::{File as ListFile, ListParser};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -225,6 +226,14 @@ impl Conn {
         Ok(files
             .into_iter()
             .filter(|f| f.name() != "." && f.name() != "..")
+            // Names are used to build local paths: one that could leave its folder is dropped.
+            .filter(|f| {
+                let ok = safe_name(f.name());
+                if !ok {
+                    connlog::log(format!("{dir}: ignored an unsafe name {:?}", f.name()));
+                }
+                ok
+            })
             .map(|f| Entry {
                 path: PathBuf::from(join(dir, f.name())),
                 name: f.name().to_owned(),
@@ -505,6 +514,9 @@ fn get_file(conn: &SharedConn, remote: &str, local: &Path, size: u64, p: &Progre
     }
     out.flush()?;
     stream.finish().map_err(|e| step_err(&format!("RETR {remote} (end)"), e))?;
+    drop(out);
+    // Downloaded files carry the Mark-of-the-Web, like a browser download (label() has no password).
+    set_zone(&target, format!("[ZoneTransfer]\r\nZoneId=3\r\nHostUrl={}{remote}\r\n", c.target.label()).as_bytes());
     connlog::log(format!("RETR {remote}: done"));
     Ok(true)
 }
