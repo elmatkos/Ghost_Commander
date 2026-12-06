@@ -20,6 +20,8 @@ mod filedialog;
 mod fullscreen;
 mod image_viewer;
 mod log;
+#[cfg(windows)]
+mod opengl;
 mod panel;
 mod pdf_viewer;
 mod shell_menu;
@@ -2140,19 +2142,8 @@ fn main() -> eframe::Result<()> {
     if !flag(["--no-log", "/nolog"]) && (flag(["--log", "/log"]) || theme::load_settings().logging) {
         log::enable();
     }
-    // WinPE package: a Mesa opengl32.dll (software OpenGL, there is no GPU driver) sits beside the exe.
-    // Keep it on its pure software rasteriser (its d3d12 back end needs DLLs WinPE lacks) and limit
-    // the threads (the default, one per core, hung or powered off an 8-core AMD laptop).
-    // Normal installs have no such DLL, so a real OpenGL driver is never touched.
-    let mesa_beside_exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("libgallium_wgl.dll").is_file())).unwrap_or(false);
-    if mesa_beside_exe {
-        log::log("bundled Mesa found: software OpenGL (llvmpipe)");
-        for (key, value) in [("GALLIUM_DRIVER", "llvmpipe"), ("MESA_D3D12_DEFAULT_ADAPTER_NAME", "none"), ("LP_NUM_THREADS", "4")] {
-            if std::env::var_os(key).is_none() {
-                std::env::set_var(key, value);
-            }
-        }
-    }
+    #[cfg(windows)]
+    opengl::load_opengl();
     // Same place and size as last time (a position that is far off-screen is ignored).
     let saved = theme::load_settings();
     let mut viewport = egui::ViewportBuilder::default();

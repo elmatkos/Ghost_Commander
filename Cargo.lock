@@ -1424,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "gc-app"
-version = "0.39.3"
+version = "0.39.4"
 dependencies = [
  "cfb",
  "chrono",
@@ -1451,7 +1451,7 @@ dependencies = [
 
 [[package]]
 name = "gc-archive"
-version = "0.39.3"
+version = "0.39.4"
 dependencies = [
  "chrono",
  "flate2",
@@ -1466,7 +1466,7 @@ dependencies = [
 
 [[package]]
 name = "gc-core"
-version = "0.39.3"
+version = "0.39.4"
 dependencies = [
  "crc32fast",
  "md-5",
@@ -1478,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "gc-dism"
-version = "0.39.3"
+version = "0.39.4"
 dependencies = [
  "gc-core",
  "serde",
@@ -1488,7 +1488,7 @@ dependencies = [
 
 [[package]]
 name = "gc-ftp"
-version = "0.39.3"
+version = "0.39.4"
 dependencies = [
  "chrono",
  "gc-core",
@@ -1502,7 +1502,7 @@ dependencies = [
 
 [[package]]
 name = "gc-sysinfo"
-version = "0.39.3"
+version = "0.39.4"
 dependencies = [
  "gc-core",
  "windows 0.58.0",
