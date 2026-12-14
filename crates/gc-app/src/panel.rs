@@ -68,7 +68,7 @@ pub enum PanelAction {
     Open(PathBuf),
     /// A file inside an archive: extract it to the scratch folder, then use it.
     ArchiveFile { index: Arc<ArchiveIndex>, inner: String, mode: FileUse },
-    /// Context menu of a server item: rename it.
+    /// Rename the item under the cursor (context menu of a server item, slow double click, long press).
     Rename,
     /// Open the FTP connection log (button, or after a failed connect).
     FtpLog,
@@ -110,6 +110,10 @@ pub struct Panel {
     filter_focus: bool,
     cursor: usize,
     marked: HashSet<PathBuf>,
+    /// The last single click on a row and when it happened, for the slow double click.
+    last_click: Option<(PathBuf, f64)>,
+    /// The held mouse button already started a drag or a rename.
+    gesture_done: bool,
     error: Option<String>,
     scroll_to_cursor: bool,
     last_offset: f32,
@@ -161,6 +165,8 @@ impl Panel {
             filter_focus: false,
             cursor: 0,
             marked: HashSet::new(),
+            last_click: None,
+            gesture_done: false,
             error: None,
             scroll_to_cursor: false,
             last_offset: 0.0,
@@ -1121,19 +1127,53 @@ impl Panel {
             self.scroll_to_cursor = false;
         }
 
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.gesture_done = false;
+        }
         let out = area.show_rows(ui, ROW_H, self.entries.len(), |ui, range| {
             for i in range {
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
+                // Files inside archives are read-only, so only disk and server items are renamed.
+                let renamable = self.archive.is_none() && self.entries[i].name != PARENT;
+                let plain = ui.input(|i| i.modifiers.is_none());
+                if resp.clicked() && !resp.double_clicked() && renamable && plain {
+                    let (path, now) = (self.entries[i].path.clone(), ui.input(|i| i.time));
+                    if active && self.cursor == i && is_slow_second_click(self.last_click.as_ref(), &path, now) {
+                        self.last_click = None;
+                        self.action = Some(PanelAction::Rename);
+                    } else {
+                        self.last_click = Some((path, now));
+                    }
+                }
+                // How far the mouse has moved since the button went down, and for how long it is down.
+                let (moved, held) = ui.input(|i| {
+                    let moved = i.pointer.press_origin().zip(i.pointer.latest_pos()).map_or(0.0, |(a, b)| a.distance(b));
+                    (moved, i.pointer.press_start_time().map_or(0.0, |t| i.time - t))
+                });
+                if renamable && plain && !self.gesture_done && moved <= DRAG_DISTANCE && resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()) {
+                    if held >= HOLD_TO_RENAME {
+                        self.gesture_done = true;
+                        self.last_click = None;
+                        self.cursor = i;
+                        clicked = true;
+                        self.action = Some(PanelAction::Rename);
+                    } else {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(HOLD_TO_RENAME - held));
+                    }
+                }
                 if resp.clicked() || resp.double_clicked() {
                     self.cursor = i;
                     clicked = true;
                 }
                 if resp.double_clicked() {
+                    self.last_click = None;
                     self.enter();
                     return;
                 }
                 if self.entries[i].name != PARENT {
-                    if resp.drag_started_by(egui::PointerButton::Primary) && self.disk_folder().is_some() {
+                    // Only a real movement drags: egui also calls a long press a drag.
+                    if resp.dragged_by(egui::PointerButton::Primary) && moved > DRAG_DISTANCE && !self.gesture_done && self.disk_folder().is_some() {
+                        self.gesture_done = true;
                         // Like Explorer: dragging an unmarked row takes that row alone.
                         self.cursor = i;
                         clicked = true;
@@ -1228,6 +1268,16 @@ impl Panel {
         self.show_status(ui, theme);
         clicked
     }
+}
+
+/// Mouse movement (points) that turns a press into a drag.
+const DRAG_DISTANCE: f32 = 6.0;
+/// Seconds the button is held on a row to rename it.
+const HOLD_TO_RENAME: f64 = 2.0;
+
+/// Two single clicks on the same row about a second apart rename it (a fast double click opens).
+fn is_slow_second_click(last: Option<&(PathBuf, f64)>, path: &Path, now: f64) -> bool {
+    last.is_some_and(|(p, t)| p == path && (0.5..=1.5).contains(&(now - t)))
 }
 
 /// Total size of the files in a folder, the sub-folders worked on in parallel.
@@ -1636,5 +1686,21 @@ mod missing_tests {
         assert_eq!(nearest_existing(&tmp.join("gc_gone_a").join("b")), Some(tmp.clone()));
         let drive = nearest_existing(Path::new(r"Q:\no\such\dir"));
         assert!(drive.is_some_and(|d| d.exists()));
+    }
+}
+
+#[cfg(test)]
+mod rename_click_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_slow_second_click_on_the_same_item_renames() {
+        let last = (PathBuf::from("a.txt"), 10.0);
+        let hit = |name: &str, now: f64| is_slow_second_click(Some(&last), Path::new(name), now);
+        assert!(hit("a.txt", 11.0));
+        assert!(!hit("a.txt", 10.3), "that is a double click");
+        assert!(!hit("a.txt", 12.0), "too late");
+        assert!(!hit("b.txt", 11.0));
+        assert!(!is_slow_second_click(None, Path::new("a.txt"), 11.0));
     }
 }

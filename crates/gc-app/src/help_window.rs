@@ -27,6 +27,7 @@ const GROUPS: [(&str, &[(&str, &str)]); 10] = [
         "Alt",
         &[
             ("Alt+F1 / Alt+F2", "Pick a drive for the left / right panel"),
+            ("Slow double click, hold 2 s", "Rename the item (two clicks about 1 s apart, or hold the mouse button)"),
             ("Alt+F5", "Pack the selection into a new archive (7z, zip, tar.gz, tar.xz)"),
         ],
     ),
