@@ -8,7 +8,7 @@ A fast dual-pane file manager for Windows (x64), written in Rust, in the traditi
 
 - Two panels with tabs, locked tabs, bookmarks, quick filter, command line and the Explorer context menu.
 - Copy / move / delete as background jobs with progress, pause, speed limit and conflict handling.
-- Archives as folders: 7z, zip, tar.gz, tar.xz, tar (RAR read only); packing into 7z, zip, tar.gz, tar.xz.
+- Archives as folders: 7z, zip, tar.gz, tar.xz, tar (RAR and ISO disc images read only); packing into 7z, zip, tar.gz, tar.xz.
 - Viewers for text (syntax colors), hex, images, PDF, event logs, DOCX / ODT / RTF / MSG; built-in editor.
 - Search (also inside archives), folder and file compare, checksums and their verification, folder sizes.
 - FTP / FTPS client with saved sessions.

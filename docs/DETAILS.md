@@ -9,6 +9,7 @@ A fast, modern, dual-pane file manager written in Rust. It follows the Norton / 
 
 - Speed first: instant directory listing, no UI stalls, all I/O off the UI thread.
 - Native archive support (7z, zip, tar, rar read) treated as folders, no external 7-Zip needed.
+- ISO disc images open as folders too (Enter), and F5 copies files and folders out of them. UDF (Windows install media) and ISO 9660 with Rock Ridge or Joliet names are read directly, without mounting, so it works in WinPE. Read only; symbolic links are skipped.
 - Built-in image viewer: opens the full image at native size if it fits the monitor, otherwise scales proportionally to 75% of the monitor *height* (wide-monitor friendly).
 - Modern look (dark/light themes, crisp fonts, icons) without losing keyboard-first workflow.
 
@@ -31,7 +32,7 @@ Ghost_Commander/
   Cargo.toml            (workspace)
   crates/
     gc-core/            file ops, background jobs, hashing, file types, Windows fs
-    gc-archive/         archive providers (7z, zip, tar, rar read) browsed as folders
+    gc-archive/         archive providers (7z, zip, tar, rar and iso read) browsed as folders
     gc-sysinfo/         system information (SMBIOS, CPU, TPM, drives, ...)
     gc-ftp/             FTP / FTPS client, ftp:// link parsing, saved sessions
     gc-dism/            DISM image mounting: mounted-image query, WIM image list, background dism.exe jobs

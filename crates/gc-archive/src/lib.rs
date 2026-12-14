@@ -1,7 +1,9 @@
-//! Browse and extract archives as if they were folders. Formats: zip, 7z (read-only for now).
+//! Browse and extract archives as if they were folders: zip, 7z, tar, rar and ISO disc images.
 //!
 //! An archive is read once into an [`ArchiveIndex`] (the "central directory"); folder listings
 //! are then derived from that index without touching the file again.
+
+mod iso;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
@@ -19,6 +21,7 @@ enum Kind {
     SevenZip,
     Tar(Compression),
     Rar,
+    Iso,
 }
 
 /// Outer compression of a tarball.
@@ -34,6 +37,8 @@ fn kind_of(path: &Path) -> Option<Kind> {
     let ends = |suffixes: &[&str]| suffixes.iter().any(|s| name.ends_with(s));
     if ends(&[".zip"]) {
         Some(Kind::Zip)
+    } else if ends(&[".iso"]) {
+        Some(Kind::Iso)
     } else if ends(&[".rar"]) {
         Some(Kind::Rar)
     } else if ends(&[".7z"]) {
@@ -61,7 +66,7 @@ struct ArchiveEntry {
     is_dir: bool,
     size: u64,
     modified: Option<SystemTime>,
-    /// Position in the zip central directory (unused for 7z).
+    /// Position in the zip central directory or in `ArchiveIndex::runs` (unused otherwise).
     zip_index: usize,
 }
 
@@ -70,6 +75,8 @@ pub struct ArchiveIndex {
     pub file: PathBuf,
     kind: Kind,
     entries: Vec<ArchiveEntry>,
+    /// Where the data of each file of a disc image lies (empty for the other formats).
+    runs: Vec<Vec<iso::Run>>,
 }
 
 /// Normalizes an entry name; `None` for names that could escape the destination folder.
@@ -130,14 +137,26 @@ pub fn open_cached(file: &Path) -> io::Result<std::sync::Arc<ArchiveIndex>> {
 
 pub fn open(file: &Path) -> io::Result<ArchiveIndex> {
     let kind = kind_of(file).ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "unsupported archive type"))?;
+    let mut runs = Vec::new();
     let entries = match kind {
         Kind::Zip => read_zip_index(file)?,
         Kind::SevenZip => read_7z_index(file)?,
         Kind::Tar(c) => read_tar_index(file, c)?,
         Kind::Rar => read_rar_index(file)?,
+        Kind::Iso => read_iso_index(file, &mut runs)?,
     };
     check_count(entries.len())?;
-    Ok(ArchiveIndex { file: file.to_path_buf(), kind, entries })
+    Ok(ArchiveIndex { file: file.to_path_buf(), kind, entries, runs })
+}
+
+fn read_iso_index(file: &Path, runs: &mut Vec<Vec<iso::Run>>) -> io::Result<Vec<ArchiveEntry>> {
+    let mut entries = Vec::new();
+    for node in iso::read_index(file, MAX_ENTRIES)? {
+        let Some(path) = normalize(&node.path) else { continue };
+        entries.push(ArchiveEntry { path, is_dir: node.is_dir, size: node.size, modified: node.modified, zip_index: runs.len() });
+        runs.push(node.runs);
+    }
+    Ok(entries)
 }
 
 fn read_zip_index(file: &Path) -> io::Result<Vec<ArchiveEntry>> {
@@ -302,6 +321,33 @@ impl ArchiveIndex {
             Kind::SevenZip => self.extract_7z(&items, dest_dir, p, &mark),
             Kind::Tar(c) => self.extract_tar(c, &items, dest_dir, p, &mark),
             Kind::Rar => self.extract_rar(&items, dest_dir, p, &mark),
+            Kind::Iso => self.extract_iso(&items, dest_dir, p, &mark),
+        }
+    }
+
+    /// Files of a disc image are stored uncompressed, so they are copied one after another
+    /// in the order of the listing.
+    fn extract_iso(&self, items: &[Item], dest_dir: &Path, p: &Progress, mark: &(dyn Fn(&Path) + Sync)) {
+        let mut image = match File::open(&self.file) {
+            Ok(f) => f,
+            Err(e) => return p.fail(format!("{}: {e}", self.file.display())),
+        };
+        for entry in items {
+            if p.cancelled() {
+                break;
+            }
+            let target = dest_dir.join(&entry.rel);
+            let result = if entry.is_dir {
+                fs::create_dir_all(&target).map(|()| None)
+            } else {
+                let runs = self.runs.get(entry.zip_index).map_or(&[][..], Vec::as_slice);
+                prepare_parent(&target).and_then(|_| jobs::copy_stream(&mut iso::RunReader::new(&mut image, runs), entry.size, &target, p))
+            };
+            match result {
+                Ok(Some(written)) => mark(&written),
+                Ok(None) => {}
+                Err(e) => p.fail(format!("{}: {e}", entry.path)),
+            }
         }
     }
 
@@ -1051,6 +1097,85 @@ mod zone_tests {
             assert!(p.errors().is_empty(), "{:?}", p.errors());
             let (path, ..) = index.entry_list().into_iter().find(|e| !e.1).unwrap();
             assert_eq!(zone_of(&out.join(path)).as_deref(), Some(mark), "{name}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod iso_tests {
+    use super::*;
+
+    /// Unpacks one of the small images in `testdata` (made with Windows IMAPI2).
+    fn image(dir: &Path, name: &str) -> PathBuf {
+        let packed = File::open(format!("{}/testdata/{name}.iso.gz", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let file = dir.join(format!("{name}.iso"));
+        io::copy(&mut flate2::read::GzDecoder::new(packed), &mut File::create(&file).unwrap()).unwrap();
+        file
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gc_iso_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn udf_and_joliet_images_are_listed_and_extracted() {
+        for name in ["udf102", "udf250", "joliet"] {
+            let dir = scratch(name);
+            let index = open(&image(&dir, name)).unwrap();
+            let top: Vec<String> = index.list("").into_iter().map(|e| e.name).collect();
+            assert_eq!(top, ["docs", "empty", "a.txt"], "{name}");
+            assert_eq!(index.list("docs/deep").len(), 62, "{name}");
+
+            let out = dir.join("out");
+            fs::create_dir(&out).unwrap();
+            let p = Progress::default();
+            index.extract(&top, &out, &p);
+            assert!(p.errors().is_empty(), "{name}: {:?}", p.errors());
+            assert_eq!(fs::read_to_string(out.join("a.txt")).unwrap(), "A");
+            assert_eq!(fs::read_to_string(out.join("docs/A long file name with spaces - žltý kôň.txt")).unwrap(), "long", "{name}");
+            let expected: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+            assert_eq!(fs::read(out.join("docs/deep/c.bin")).unwrap(), expected, "{name}");
+            assert_eq!(fs::read(out.join("docs/deep/zero.dat")).unwrap(), b"");
+            assert_eq!(fs::read_to_string(out.join("docs/deep/file_number_60.txt")).unwrap(), "60");
+            assert!(out.join("empty").is_dir());
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn plain_iso9660_names_lose_the_version_suffix() {
+        let dir = scratch("plain");
+        let index = open(&image(&dir, "plain")).unwrap();
+        let names: Vec<String> = index.list("SUB").into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["B.TXT"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn damaged_images_fail_without_writing_short_files() {
+        let dir = scratch("bad");
+        let junk = dir.join("junk.iso");
+        fs::write(&junk, vec![0x55u8; 1 << 20]).unwrap();
+        assert!(open(&junk).is_err());
+
+        // cut every image at many places: an error or a partial listing, never a panic
+        for name in ["udf102", "udf250", "joliet"] {
+            let data = fs::read(image(&dir, name)).unwrap();
+            for cut in (0..data.len()).step_by(data.len() / 97 + 1) {
+                fs::write(&junk, &data[..cut]).unwrap();
+                let _ = open(&junk);
+            }
+            // and damage single sectors
+            for sector in 16..(data.len() / 2048) {
+                let mut broken = data.clone();
+                broken[sector * 2048 + 16..sector * 2048 + 64].fill(0xFF);
+                fs::write(&junk, &broken).unwrap();
+                let _ = open(&junk);
+            }
         }
         fs::remove_dir_all(&dir).unwrap();
     }
