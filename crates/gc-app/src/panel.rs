@@ -23,8 +23,9 @@ struct ArchiveView {
 struct Loading {
     rx: Receiver<io::Result<Arc<ArchiveIndex>>>,
     label: String,
-    /// Opened from inside the current archive (keeps the current one on the stack).
-    nested: bool,
+    /// Kept to ask for a password and try again. `Nested` keeps the current archive on the stack.
+    source: ArchiveSource,
+    with_password: bool,
 }
 
 /// An FTP server shown as a folder tree. The panel's `cwd` is the remote folder (a `/` path).
@@ -76,6 +77,17 @@ pub enum PanelAction {
     FtpFile { conn: SharedConn, remote: String, mode: FileUse },
     /// Context menu of an archive item: extract the selection to the other panel.
     Extract,
+    /// An archive needs a password before it can be opened. `unlock_parent`: it is a file inside an
+    /// encrypted archive; otherwise its own list of files is encrypted.
+    ArchivePassword { source: ArchiveSource, label: String, unlock_parent: bool, wrong: bool },
+}
+
+/// Where an archive to be opened comes from.
+#[derive(Clone)]
+pub enum ArchiveSource {
+    Disk(PathBuf),
+    /// File `.1` inside the already open archive `.0`.
+    Nested(Arc<ArchiveIndex>, String),
 }
 
 pub struct Panel {
@@ -586,7 +598,13 @@ impl Panel {
                 let index = a.index.clone();
                 let inner = join_inner(&a.inner, &e.name);
                 let label = format!("{}\\{}", self.location(), e.name);
-                self.start_loading(label, true, move || gc_archive::open_nested(&index, &inner).map(Arc::new));
+                let locked = index.needs_password(std::slice::from_ref(&inner));
+                let source = ArchiveSource::Nested(index, inner);
+                if locked {
+                    self.action = Some(PanelAction::ArchivePassword { source, label, unlock_parent: true, wrong: false });
+                } else {
+                    self.load_archive(source, label, None);
+                }
             } else {
                 let index = a.index.clone();
                 let inner = join_inner(&a.inner, &e.name);
@@ -595,22 +613,27 @@ impl Panel {
         } else if e.is_dir {
             self.go_to(e.path, None);
         } else if gc_archive::is_archive(&e.path) {
-            let path = e.path;
-            self.start_loading(path.display().to_string(), false, move || gc_archive::open_cached(&path));
+            let label = e.path.display().to_string();
+            self.load_archive(ArchiveSource::Disk(e.path), label, None);
         } else {
             self.action = Some(PanelAction::Open(e.path));
         }
     }
 
     /// Opens an archive on a worker thread so big files never freeze the window.
-    fn start_loading(&mut self, label: String, nested: bool, work: impl FnOnce() -> io::Result<Arc<ArchiveIndex>> + Send + 'static) {
+    pub fn load_archive(&mut self, source: ArchiveSource, label: String, password: Option<String>) {
         let (tx, rx) = mpsc::channel();
         let ctx = self.ctx.clone();
+        let (from, with_password) = (source.clone(), password.is_some());
         std::thread::spawn(move || {
-            let _ = tx.send(work());
+            let password = password.as_deref();
+            let _ = tx.send(match from {
+                ArchiveSource::Disk(path) => gc_archive::open_cached_with_password(&path, password),
+                ArchiveSource::Nested(index, inner) => gc_archive::open_nested_with_password(&index, &inner, password).map(Arc::new),
+            });
             ctx.request_repaint();
         });
-        self.loading = Some(Loading { rx, label, nested });
+        self.loading = Some(Loading { rx, label, source, with_password });
     }
 
     /// Picks up a finished archive open; called every frame.
@@ -627,12 +650,15 @@ impl Panel {
         match result {
             Ok(index) => {
                 let outer = self.archive.take();
-                if l.nested {
+                if matches!(l.source, ArchiveSource::Nested(..)) {
                     self.stack.extend(outer);
                 }
                 self.cwd = index.file.clone();
                 self.archive = Some(ArchiveView { index, inner: String::new(), label: l.label });
                 self.enter_listing();
+            }
+            Err(e) if gc_archive::is_password_error(&e) => {
+                self.action = Some(PanelAction::ArchivePassword { source: l.source, label: l.label, unlock_parent: false, wrong: l.with_password });
             }
             Err(e) => self.error = Some(format!("{}: {e}", l.label)),
         }

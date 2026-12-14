@@ -5,7 +5,7 @@
 
 mod iso;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
@@ -77,7 +77,35 @@ pub struct ArchiveIndex {
     entries: Vec<ArchiveEntry>,
     /// Where the data of each file of a disc image lies (empty for the other formats).
     runs: Vec<Vec<iso::Run>>,
+    /// Inner paths of the files that need a password (zip, 7z, rar).
+    encrypted: HashSet<String>,
+    /// Password that opened this archive; kept in memory only, for as long as the index lives.
+    password: std::sync::Mutex<Option<String>>,
 }
+
+/// The archive (or a file in it) cannot be read without the right password.
+#[derive(Debug)]
+struct NeedPassword;
+
+impl std::fmt::Display for NeedPassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a password is needed, or the password is wrong")
+    }
+}
+
+impl std::error::Error for NeedPassword {}
+
+fn need_password() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, NeedPassword)
+}
+
+/// True when [`open`] or [`open_nested`] failed only because of the password.
+pub fn is_password_error(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<NeedPassword>())
+}
+
+/// How much of a file is decoded to check a password.
+const CHECK_BYTES: u64 = 16 << 20;
 
 /// Normalizes an entry name; `None` for names that could escape the destination folder.
 fn normalize(name: &str) -> Option<String> {
@@ -114,6 +142,11 @@ fn check_count(entries: usize) -> io::Result<()> {
 
 /// Like [`open`], but a recently opened and unchanged archive comes from memory.
 pub fn open_cached(file: &Path) -> io::Result<std::sync::Arc<ArchiveIndex>> {
+    open_cached_with_password(file, None)
+}
+
+/// [`open_cached`] for an archive whose list of files is itself encrypted.
+pub fn open_cached_with_password(file: &Path, password: Option<&str>) -> io::Result<std::sync::Arc<ArchiveIndex>> {
     let meta = fs::metadata(file)?;
     let (len, time) = (meta.len(), meta.modified().ok());
     {
@@ -125,7 +158,7 @@ pub fn open_cached(file: &Path) -> io::Result<std::sync::Arc<ArchiveIndex>> {
             return Ok(index);
         }
     }
-    let index = std::sync::Arc::new(open(file)?);
+    let index = std::sync::Arc::new(open_with_password(file, password)?);
     let mut cache = INDEX_CACHE.lock().unwrap();
     cache.retain(|c| c.0 != file);
     if cache.len() >= INDEX_CACHE_SIZE {
@@ -136,17 +169,24 @@ pub fn open_cached(file: &Path) -> io::Result<std::sync::Arc<ArchiveIndex>> {
 }
 
 pub fn open(file: &Path) -> io::Result<ArchiveIndex> {
+    open_with_password(file, None)
+}
+
+/// [`open`] with a password, which only matters when the list of files is encrypted (7z, rar).
+pub fn open_with_password(file: &Path, password: Option<&str>) -> io::Result<ArchiveIndex> {
     let kind = kind_of(file).ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "unsupported archive type"))?;
     let mut runs = Vec::new();
+    let mut encrypted = HashSet::new();
     let entries = match kind {
-        Kind::Zip => read_zip_index(file)?,
-        Kind::SevenZip => read_7z_index(file)?,
+        Kind::Zip => read_zip_index(file, &mut encrypted)?,
+        Kind::SevenZip => read_7z_index(file, password, &mut encrypted)?,
         Kind::Tar(c) => read_tar_index(file, c)?,
-        Kind::Rar => read_rar_index(file)?,
+        Kind::Rar => read_rar_index(file, password, &mut encrypted)?,
         Kind::Iso => read_iso_index(file, &mut runs)?,
     };
     check_count(entries.len())?;
-    Ok(ArchiveIndex { file: file.to_path_buf(), kind, entries, runs })
+    let password = std::sync::Mutex::new(password.map(str::to_owned));
+    Ok(ArchiveIndex { file: file.to_path_buf(), kind, entries, runs, encrypted, password })
 }
 
 fn read_iso_index(file: &Path, runs: &mut Vec<Vec<iso::Run>>) -> io::Result<Vec<ArchiveEntry>> {
@@ -159,12 +199,15 @@ fn read_iso_index(file: &Path, runs: &mut Vec<Vec<iso::Run>>) -> io::Result<Vec<
     Ok(entries)
 }
 
-fn read_zip_index(file: &Path) -> io::Result<Vec<ArchiveEntry>> {
+fn read_zip_index(file: &Path, encrypted: &mut HashSet<String>) -> io::Result<Vec<ArchiveEntry>> {
     let mut zip = zip::ZipArchive::new(BufReader::new(File::open(file)?)).map_err(io::Error::other)?;
     let mut entries = Vec::with_capacity(zip.len());
     for i in 0..zip.len() {
         let f = zip.by_index_raw(i).map_err(io::Error::other)?;
         let Some(path) = f.name().ok().and_then(|n| normalize(&n)) else { continue };
+        if f.encrypted() && !f.is_dir() {
+            encrypted.insert(path.clone());
+        }
         entries.push(ArchiveEntry { path, is_dir: f.is_dir(), size: f.size(), modified: f.last_modified().and_then(zip_time), zip_index: i });
     }
     Ok(entries)
@@ -178,19 +221,38 @@ fn zip_time(t: zip::DateTime) -> Option<SystemTime> {
         .map(SystemTime::from)
 }
 
-fn read_7z_index(file: &Path) -> io::Result<Vec<ArchiveEntry>> {
-    let reader = sevenz_rust2::ArchiveReader::new(BufReader::new(File::open(file)?), sevenz_rust2::Password::empty())
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    Ok(reader
-        .archive()
-        .files
-        .iter()
-        .filter(|f| !f.is_anti_item)
-        .filter_map(|f| {
-            let modified = f.has_last_modified_date.then(|| nt_time(u64::from(f.last_modified_date))).flatten();
-            Some(ArchiveEntry { path: normalize(&f.name)?, is_dir: f.is_directory, size: f.size, modified, zip_index: 0 })
-        })
-        .collect())
+fn sevenz_password(password: Option<&str>) -> sevenz_rust2::Password {
+    password.map_or_else(sevenz_rust2::Password::empty, sevenz_rust2::Password::new)
+}
+
+/// True when the block of the file at `file_index` is AES encrypted.
+fn sevenz_encrypted(archive: &sevenz_rust2::Archive, file_index: usize) -> bool {
+    let block = archive.stream_map.file_block_index.get(file_index).copied().flatten().and_then(|b| archive.blocks.get(b));
+    block.is_some_and(|b| b.coders.iter().any(|c| c.encoder_method_id() == sevenz_rust2::EncoderMethod::ID_AES256_SHA256))
+}
+
+fn read_7z_index(file: &Path, password: Option<&str>, encrypted: &mut HashSet<String>) -> io::Result<Vec<ArchiveEntry>> {
+    use sevenz_rust2::Error;
+    let reader = sevenz_rust2::ArchiveReader::new(BufReader::new(File::open(file)?), sevenz_password(password)).map_err(|e| match e {
+        // With a password, any failure to read the encrypted directory means it was the wrong one.
+        Error::PasswordRequired | Error::MaybeBadPassword(_) => need_password(),
+        Error::ChecksumVerificationFailed if password.is_some() => need_password(),
+        e => io::Error::other(e.to_string()),
+    })?;
+    let archive = reader.archive();
+    let mut entries = Vec::new();
+    for (i, f) in archive.files.iter().enumerate() {
+        if f.is_anti_item {
+            continue;
+        }
+        let Some(path) = normalize(&f.name) else { continue };
+        let modified = f.has_last_modified_date.then(|| nt_time(u64::from(f.last_modified_date))).flatten();
+        if sevenz_encrypted(archive, i) {
+            encrypted.insert(path.clone());
+        }
+        entries.push(ArchiveEntry { path, is_dir: f.is_directory, size: f.size, modified, zip_index: 0 });
+    }
+    Ok(entries)
 }
 
 /// MS-DOS date and time packed into one u32 (date in the high half), as RAR stores them.
@@ -203,14 +265,38 @@ fn dos_time(packed: u32) -> Option<SystemTime> {
         .map(SystemTime::from)
 }
 
-fn read_rar_index(file: &Path) -> io::Result<Vec<ArchiveEntry>> {
-    let archive = unrar::Archive::new(file).open_for_listing().map_err(|e| io::Error::other(e.to_string()))?;
+fn rar_archive<'a>(file: &'a Path, password: Option<&'a str>) -> unrar::Archive<'a> {
+    match password {
+        Some(password) => unrar::Archive::with_password(file, password),
+        None => unrar::Archive::new(file),
+    }
+}
+
+fn read_rar_index(file: &Path, password: Option<&str>, encrypted: &mut HashSet<String>) -> io::Result<Vec<ArchiveEntry>> {
+    use unrar::error::Code;
+    let error = |e: unrar::error::UnrarError| match e.code {
+        Code::MissingPassword | Code::BadPassword => need_password(),
+        Code::BadData if password.is_some() => need_password(),
+        _ => io::Error::other(e.to_string()),
+    };
+    let archive = rar_archive(file, password).open_for_listing().map_err(error)?;
+    let locked = archive.has_encrypted_headers();
+    if locked && password.is_none() {
+        return Err(need_password());
+    }
     let mut entries = Vec::new();
     for header in archive {
-        let header = header.map_err(|e| io::Error::other(e.to_string()))?;
+        let header = header.map_err(error)?;
         let Some(path) = normalize(&header.filename.to_string_lossy()) else { continue };
         check_count(entries.len() + 1)?;
+        if header.is_encrypted() && !header.is_directory() {
+            encrypted.insert(path.clone());
+        }
         entries.push(ArchiveEntry { path, is_dir: header.is_directory(), size: header.unpacked_size, modified: dos_time(header.file_time), zip_index: 0 });
+    }
+    // Some versions list nothing, without an error, when the password is wrong.
+    if locked && entries.is_empty() {
+        return Err(need_password());
     }
     Ok(entries)
 }
@@ -305,6 +391,76 @@ impl ArchiveIndex {
         out
     }
 
+    fn password(&self) -> Option<String> {
+        self.password.lock().unwrap().clone()
+    }
+
+    /// True when `selected` holds encrypted files and no password has been given yet.
+    pub fn needs_password(&self, selected: &[String]) -> bool {
+        !self.encrypted.is_empty() && self.password().is_none() && self.expand(selected).iter().any(|i| self.encrypted.contains(&i.path))
+    }
+
+    /// Checks `password` on one of the encrypted files of `selected` and remembers it when it fits.
+    pub fn set_password(&self, selected: &[String], password: &str) -> io::Result<()> {
+        let items = self.expand(selected);
+        let locked = items.iter().filter(|i| !i.is_dir && i.size > 0 && self.encrypted.contains(&i.path));
+        // zip entries can be read on their own, so take the cheapest; solid formats decode from the start.
+        let sample = if self.kind == Kind::Zip { locked.min_by_key(|i| i.size) } else { locked.into_iter().next() };
+        if let Some(item) = sample {
+            self.check_password(item, password)?;
+        }
+        *self.password.lock().unwrap() = Some(password.to_owned());
+        Ok(())
+    }
+
+    fn check_password(&self, item: &Item, password: &str) -> io::Result<()> {
+        /// Reads the start of the data; a wrong key fails to decompress or fails the checksum.
+        fn probe(data: &mut dyn io::Read) -> io::Result<u64> {
+            io::copy(&mut io::Read::take(data, CHECK_BYTES), &mut io::sink())
+        }
+        let wrong = |_| need_password();
+        match self.kind {
+            Kind::Zip => {
+                let mut zip = zip::ZipArchive::new(BufReader::new(File::open(&self.file)?)).map_err(io::Error::other)?;
+                let mut data = zip.by_index_decrypt(item.zip_index, password.as_bytes()).map_err(|e| match e {
+                    zip::result::ZipError::InvalidPassword => need_password(),
+                    e => io::Error::other(e),
+                })?;
+                probe(&mut data).map_err(wrong)?;
+            }
+            Kind::SevenZip => {
+                let key = sevenz_rust2::Password::new(password);
+                let mut source = BufReader::new(File::open(&self.file)?);
+                let archive = sevenz_rust2::Archive::read(&mut source, &key).map_err(|e| io::Error::other(e.to_string()))?;
+                let block = archive.files.iter().position(|f| normalize(&f.name).as_deref() == Some(item.path.as_str()));
+                let Some(block) = block.and_then(|i| archive.stream_map.file_block_index[i]) else { return Ok(()) };
+                let mut result = Ok(0);
+                sevenz_rust2::BlockDecoder::new(1, block, &archive, &key, &mut source)
+                    .for_each_entries(&mut |entry, data| {
+                        if normalize(&entry.name).as_deref() != Some(item.path.as_str()) {
+                            return Ok(true);
+                        }
+                        result = probe(data);
+                        Ok(false)
+                    })
+                    .map_err(|_| need_password())?;
+                result.map_err(wrong)?;
+            }
+            Kind::Rar => {
+                let mut archive = rar_archive(&self.file, Some(password)).open_for_processing().map_err(|_| need_password())?;
+                while let Some(header) = archive.read_header().map_err(|_| need_password())? {
+                    if normalize(&header.entry().filename.to_string_lossy()).as_deref() == Some(item.path.as_str()) {
+                        header.test().map_err(|_| need_password())?;
+                        break;
+                    }
+                    archive = header.skip().map_err(|_| need_password())?;
+                }
+            }
+            Kind::Tar(_) | Kind::Iso => {}
+        }
+        Ok(())
+    }
+
     /// Extracts `selected` (inner paths) into `dest_dir`. Errors per item go to `p`.
     pub fn extract(&self, selected: &[String], dest_dir: &Path, p: &Progress) {
         let items = self.expand(selected);
@@ -322,6 +478,10 @@ impl ArchiveIndex {
             Kind::Tar(c) => self.extract_tar(c, &items, dest_dir, p, &mark),
             Kind::Rar => self.extract_rar(&items, dest_dir, p, &mark),
             Kind::Iso => self.extract_iso(&items, dest_dir, p, &mark),
+        }
+        // A password that did not fit some file is dropped, so the next copy asks again.
+        if !p.errors().is_empty() && items.iter().any(|i| self.encrypted.contains(&i.path)) {
+            *self.password.lock().unwrap() = None;
         }
     }
 
@@ -363,8 +523,9 @@ impl ArchiveIndex {
                 wanted.insert(entry.path.as_str(), (&entry.rel, entry.size));
             }
         }
+        let password = self.password();
         let result = (|| -> Result<(), unrar::error::UnrarError> {
-            let mut archive = unrar::Archive::new(&self.file).open_for_processing()?;
+            let mut archive = rar_archive(&self.file, password.as_deref()).open_for_processing()?;
             while let Some(header) = archive.read_header()? {
                 if p.cancelled() || wanted.is_empty() {
                     break;
@@ -444,6 +605,7 @@ impl ArchiveIndex {
             }
         }
         let files: Vec<&Item> = items.iter().filter(|i| !i.is_dir).collect();
+        let password = self.password();
         let chunk_len = files.len().div_ceil(rayon::current_num_threads() * 4).max(1);
         files.par_chunks(chunk_len).for_each(|chunk| {
             let mut zip = match File::open(&self.file).map_err(io::Error::other).and_then(|f| zip::ZipArchive::new(BufReader::new(f)).map_err(io::Error::other)) {
@@ -456,7 +618,9 @@ impl ArchiveIndex {
                 }
                 let target = dest_dir.join(&entry.rel);
                 let result = prepare_parent(&target).and_then(|_| {
-                    let mut f = zip.by_index(entry.zip_index).map_err(io::Error::other)?;
+                    // The password is ignored for files that are not encrypted.
+                    let options = zip::read::ZipReadOptions::new().password(password.as_deref().map(str::as_bytes));
+                    let mut f = zip.by_index_with_options(entry.zip_index, options).map_err(io::Error::other)?;
                     jobs::copy_stream(&mut f, entry.size, &target, p)
                 });
                 match result {
@@ -482,7 +646,7 @@ impl ArchiveIndex {
         }
         let open = File::open(&self.file)
             .map_err(|e| e.to_string())
-            .and_then(|f| sevenz_rust2::ArchiveReader::new(BufReader::new(f), sevenz_rust2::Password::empty()).map_err(|e| e.to_string()));
+            .and_then(|f| sevenz_rust2::ArchiveReader::new(BufReader::new(f), sevenz_password(self.password().as_deref())).map_err(|e| e.to_string()));
         let mut reader = match open {
             Ok(r) => r,
             Err(e) => return p.fail(format!("{}: {e}", self.file.display())),
@@ -533,7 +697,12 @@ pub fn extract_to_scratch(parent: &ArchiveIndex, inner: &str) -> io::Result<Path
 /// Opens an archive stored inside `parent` (at inner path `inner`) after extracting it to the
 /// scratch folder. Call off the UI thread.
 pub fn open_nested(parent: &ArchiveIndex, inner: &str) -> io::Result<ArchiveIndex> {
-    open(&extract_to_scratch(parent, inner)?)
+    open_nested_with_password(parent, inner, None)
+}
+
+/// [`open_nested`] for an inner archive whose list of files is encrypted.
+pub fn open_nested_with_password(parent: &ArchiveIndex, inner: &str, password: Option<&str>) -> io::Result<ArchiveIndex> {
+    open_with_password(&extract_to_scratch(parent, inner)?, password)
 }
 
 /// Deletes the scratch folder of [`open_nested`]; call on exit.
@@ -1099,6 +1268,136 @@ mod zone_tests {
             assert_eq!(zone_of(&out.join(path)).as_deref(), Some(mark), "{name}");
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod password_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gc_pw_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample(name: &str) -> PathBuf {
+        PathBuf::from(format!("{}/testdata/{name}", env!("CARGO_MANIFEST_DIR")))
+    }
+
+    /// Asks for a password, refuses a wrong one, then extracts everything with the right one.
+    fn unlock_and_extract(index: &ArchiveIndex, password: &str, dir: &Path) -> PathBuf {
+        let all: Vec<String> = index.list("").into_iter().map(|e| e.name).collect();
+        assert!(!all.is_empty());
+        assert!(index.needs_password(&all));
+        let e = index.set_password(&all, "not the password").unwrap_err();
+        assert!(is_password_error(&e), "{e}");
+        assert!(index.needs_password(&all), "a wrong password is not kept");
+        index.set_password(&all, password).unwrap();
+        assert!(!index.needs_password(&all));
+        let out = dir.join("out");
+        fs::create_dir(&out).unwrap();
+        let p = Progress::default();
+        index.extract(&all, &out, &p);
+        assert!(p.errors().is_empty(), "{:?}", p.errors());
+        out
+    }
+
+    fn zip_with(tag: &str, options: zip::write::SimpleFileOptions) {
+        let dir = scratch(tag);
+        let file = dir.join("t.zip");
+        let mut w = zip::ZipWriter::new(File::create(&file).unwrap());
+        w.start_file("secret.txt", options).unwrap();
+        w.write_all(b"the secret text, long enough to be compressed compressed compressed").unwrap();
+        w.start_file("open.txt", zip::write::SimpleFileOptions::default()).unwrap();
+        w.write_all(b"open").unwrap();
+        w.finish().unwrap();
+
+        let index = open(&file).unwrap();
+        assert!(!index.needs_password(&["open.txt".to_owned()]));
+        let out = unlock_and_extract(&index, "gh\u{f4}st", &dir);
+        assert!(fs::read(out.join("secret.txt")).unwrap().starts_with(b"the secret text"));
+        assert_eq!(fs::read(out.join("open.txt")).unwrap(), b"open");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn zip_with_aes_password() {
+        zip_with("aes", zip::write::SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, "gh\u{f4}st"));
+    }
+
+    #[test]
+    fn zip_with_classic_password() {
+        use zip::unstable::write::FileOptionsExt;
+        zip_with("zipcrypto", zip::write::SimpleFileOptions::default().with_deprecated_encryption("gh\u{f4}st".as_bytes()).unwrap());
+    }
+
+    fn sevenz_with(tag: &str, encrypt_names: bool) {
+        let dir = scratch(tag);
+        let file = dir.join("t.7z");
+        let mut w = sevenz_rust2::ArchiveWriter::create(&file).unwrap();
+        w.set_content_methods(vec![
+            sevenz_rust2::encoder_options::AesEncoderOptions::new(sevenz_rust2::Password::new("pw")).into(),
+            sevenz_rust2::encoder_options::Lzma2Options::from_level(1).into(),
+        ]);
+        w.set_encrypt_header(encrypt_names);
+        for (name, data) in [("a.txt", "alpha alpha alpha alpha"), ("b.txt", "beta beta beta beta")] {
+            w.push_archive_entry(sevenz_rust2::ArchiveEntry::new_file(name), Some(data.as_bytes())).unwrap();
+        }
+        w.finish().unwrap();
+
+        let index = if encrypt_names {
+            for wrong in [None, Some("nope")] {
+                let e = open_with_password(&file, wrong).unwrap_err();
+                assert!(is_password_error(&e), "{wrong:?}: {e}");
+            }
+            open_with_password(&file, Some("pw")).unwrap()
+        } else {
+            open(&file).unwrap()
+        };
+        let out = if encrypt_names {
+            let out = dir.join("out");
+            fs::create_dir(&out).unwrap();
+            let p = Progress::default();
+            index.extract(&["a.txt".to_owned(), "b.txt".to_owned()], &out, &p);
+            assert!(p.errors().is_empty(), "{:?}", p.errors());
+            out
+        } else {
+            unlock_and_extract(&index, "pw", &dir)
+        };
+        assert_eq!(fs::read_to_string(out.join("b.txt")).unwrap(), "beta beta beta beta");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sevenz_with_encrypted_files() {
+        sevenz_with("7z", false);
+    }
+
+    #[test]
+    fn sevenz_with_encrypted_names() {
+        sevenz_with("7zh", true);
+    }
+
+    #[test]
+    fn rar_with_encrypted_files() {
+        let dir = scratch("rar");
+        let index = open(&sample("crypted.rar")).unwrap();
+        unlock_and_extract(&index, "unrar", &dir);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rar_with_encrypted_names() {
+        let file = sample("encrypted-names.rar");
+        for wrong in [None, Some("nope")] {
+            let e = open_with_password(&file, wrong).unwrap_err();
+            assert!(is_password_error(&e), "{wrong:?}: {e}");
+        }
+        let index = open_with_password(&file, Some("password")).unwrap();
+        assert!(!index.list("").is_empty());
     }
 }
 

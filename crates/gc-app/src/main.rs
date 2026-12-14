@@ -46,7 +46,7 @@ use dism_window::DismWindow;
 use ftp_window::{FtpLogWindow, FtpWindow};
 use help_window::HelpWindow;
 use gc_archive::{ArchiveIndex, PackFormat};
-use panel::{FileUse, Panel, PanelAction, SortKey};
+use panel::{ArchiveSource, FileUse, Panel, PanelAction, SortKey};
 use options::Options;
 use bookmarks_window::Bookmarks;
 use checksums_window::ChecksumsWindow;
@@ -83,6 +83,27 @@ enum Dialog {
     FtpDelete { conn: gc_ftp::SharedConn, items: Vec<gc_ftp::RemoteItem> },
     /// Pack items into a new archive `name.ext` in `dest_dir`.
     Pack { srcs: Vec<PathBuf>, dest_dir: String, name: String, format: PackFormat },
+    /// Password of an encrypted archive; `wrong` after a failed try.
+    Password { locked: Locked, text: String, wrong: bool, fresh: bool },
+}
+
+/// What waits for an archive password.
+enum Locked {
+    Extract { index: Arc<ArchiveIndex>, names: Vec<String>, dest: PathBuf },
+    /// F3 / F4 / Enter on a file inside an archive.
+    Use { index: Arc<ArchiveIndex>, inner: String, mode: FileUse },
+    /// Open an archive in panel `panel` (see `PanelAction::ArchivePassword`).
+    Load { panel: usize, source: ArchiveSource, label: String, unlock_parent: bool },
+}
+
+impl Locked {
+    fn what(&self) -> String {
+        match self {
+            Locked::Extract { index, .. } => index.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            Locked::Use { inner, .. } => inner.clone(),
+            Locked::Load { label, .. } => label.clone(),
+        }
+    }
 }
 
 struct RunningJob {
@@ -404,6 +425,10 @@ impl App {
     /// File inside an archive: extract it to the scratch folder on a worker thread, then
     /// `use_file` it (see `poll_extractions`).
     fn extract_then_use(&mut self, ctx: &egui::Context, index: Arc<ArchiveIndex>, inner: String, mode: FileUse) {
+        if index.needs_password(std::slice::from_ref(&inner)) {
+            self.ask_password(Locked::Use { index, inner, mode }, false);
+            return;
+        }
         self.status = Some(format!("Extracting {inner} ..."));
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
@@ -412,6 +437,32 @@ impl App {
             ctx.request_repaint();
         });
         self.extractions.push((rx, mode));
+    }
+
+    fn ask_password(&mut self, locked: Locked, wrong: bool) {
+        self.dialog = Some(Dialog::Password { locked, text: String::new(), wrong, fresh: true });
+    }
+
+    /// Continues what was waiting for the password, or asks again when it does not fit.
+    fn unlock(&mut self, ctx: &egui::Context, locked: Locked, password: String) {
+        let checked = match &locked {
+            Locked::Extract { index, names, .. } => index.set_password(names, &password),
+            Locked::Use { index, inner, .. } => index.set_password(std::slice::from_ref(inner), &password),
+            Locked::Load { source: ArchiveSource::Nested(index, inner), unlock_parent: true, .. } => index.set_password(std::slice::from_ref(inner), &password),
+            // The list of files is encrypted: opening it is the check.
+            Locked::Load { .. } => Ok(()),
+        };
+        match checked {
+            Err(e) if gc_archive::is_password_error(&e) => self.ask_password(locked, true),
+            Err(e) => self.status = Some(format!("{}: {e}", locked.what())),
+            Ok(()) => match locked {
+                Locked::Extract { index, names, dest } => self.jobs.push(RunningJob::new(gc_archive::spawn_extract(index, names, dest), false)),
+                Locked::Use { index, inner, mode } => self.extract_then_use(ctx, index, inner, mode),
+                Locked::Load { panel, source, label, unlock_parent } => {
+                    self.panels[panel].load_archive(source, label, (!unlock_parent).then_some(password));
+                }
+            },
+        }
     }
 
     /// File on an FTP server: download it to the scratch folder on a worker thread, then `use_file` it.
@@ -1142,6 +1193,10 @@ impl App {
                     self.active = i;
                     self.open_dialog_for(Key::F5, false);
                 }
+                Some(PanelAction::ArchivePassword { source, label, unlock_parent, wrong }) => {
+                    self.active = i;
+                    self.ask_password(Locked::Load { panel: i, source, label, unlock_parent }, wrong);
+                }
                 None => {}
             }
         }
@@ -1157,6 +1212,7 @@ impl App {
         let mut newfile: Option<String> = None;
         let mut rename: Option<(Option<gc_ftp::SharedConn>, PathBuf, String)> = None;
         let mut spawned: Option<Job> = None;
+        let mut unlock: Option<(Locked, String)> = None;
 
         match dialog {
             Dialog::Confirm(op) => {
@@ -1193,7 +1249,9 @@ impl App {
                         cancel |= ui.button("Cancel (Esc)").clicked();
                     });
                 });
-                if ok {
+                if ok && index.needs_password(&names) {
+                    keep = Some(Dialog::Password { locked: Locked::Extract { index, names, dest }, text: String::new(), wrong: false, fresh: true });
+                } else if ok {
                     spawned = Some(gc_archive::spawn_extract(index, names, dest));
                 } else if !cancel {
                     keep = Some(Dialog::Extract { index, names, dest });
@@ -1390,6 +1448,29 @@ impl App {
                     keep = Some(Dialog::Pack { srcs, dest_dir, name, format });
                 }
             }
+            Dialog::Password { locked, mut text, wrong, fresh } => {
+                // The Enter that opened this dialog must not also answer it.
+                let mut ok = enter && !fresh;
+                let mut cancel = escape;
+                let what = locked.what();
+                let error = self.themes.active.error.0;
+                egui::Window::new("Password").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                    ui.label(format!("{what}\nis protected by a password."));
+                    ui.add(egui::TextEdit::singleline(&mut text).password(true)).request_focus();
+                    if wrong {
+                        ui.colored_label(error, "Wrong password, try again.");
+                    }
+                    ui.horizontal(|ui| {
+                        ok |= ui.button("OK (Enter)").clicked();
+                        cancel |= ui.button("Cancel (Esc)").clicked();
+                    });
+                });
+                if ok && !text.is_empty() {
+                    unlock = Some((locked, text));
+                } else if !cancel {
+                    keep = Some(Dialog::Password { locked, text, wrong, fresh: false });
+                }
+            }
             Dialog::MkDir(mut name) => {
                 let mut ok = enter;
                 let mut cancel = escape;
@@ -1452,6 +1533,9 @@ impl App {
         }
 
         self.dialog = keep;
+        if let Some((locked, password)) = unlock {
+            self.unlock(ctx, locked, password);
+        }
         if let Some(op) = run {
             self.start_job(op);
         }
